@@ -34,6 +34,12 @@ struct PresentationHostApp: App {
     private let interactionModel: PlozziOSAppModel?
 
     init() {
+        if ProcessInfo.processInfo.arguments.contains("--rotation-player-fixture")
+            || ProcessInfo.processInfo.arguments.contains("--live-presentation-row")
+            || ProcessInfo.processInfo.arguments.contains("--playback-settings-fixture") {
+            let delay = ProcessInfo.processInfo.environment["PLOZZ_TEST_CONTROLS_DELAY"].flatMap(Double.init)
+            UserDefaults.standard.set(delay, forKey: PlaybackControlsDelay.storageKey)
+        }
         guard ProcessInfo.processInfo.arguments.contains("--appearance-interaction-fixture")
             || ProcessInfo.processInfo.arguments.contains("--settings-interaction-fixture")
             || ProcessInfo.processInfo.arguments.contains("--playback-settings-fixture")
@@ -48,13 +54,20 @@ struct PresentationHostApp: App {
             Self.seedSyncBreakdown()
         }
         let model: PlozziOSAppModel
-        if ProcessInfo.processInfo.arguments.contains("--libraries-in-more")
+        let musicNavigation = ProcessInfo.processInfo.arguments.contains("--music-navigation-fixture")
+        let trailerLibraries = ProcessInfo.processInfo.arguments.contains("--trailer-libraries-fixture")
+        if musicNavigation || trailerLibraries || ProcessInfo.processInfo.arguments.contains("--libraries-in-more")
+            || ProcessInfo.processInfo.arguments.contains("--content-in-more")
             || ProcessInfo.processInfo.arguments.contains("--navigation-scroll-fixture")
             || ProcessInfo.processInfo.arguments.contains("--streaming-settings-source") {
             let accounts = AccountStore(secureStore: InMemorySecureStore())
+            let posterRail = ProcessInfo.processInfo.arguments.contains("--search-poster-rail")
+            if posterRail { SearchFixtureHTTP.seedPoster() }
             let provider = CollectionSettingsProvider(
                 includesAllLibrariesFixture: ProcessInfo.processInfo.arguments.contains("--all-libraries-fixture"),
-                includesNavigationScrollFixture: ProcessInfo.processInfo.arguments.contains("--navigation-scroll-fixture")
+                includesNavigationScrollFixture: ProcessInfo.processInfo.arguments.contains("--navigation-scroll-fixture"),
+                includesMusic: musicNavigation,
+                searchPoster: posterRail ? SearchFixtureHTTP.posterURL : nil
             )
             let account = Account(id: "navigation-library", from: provider.session)
             let defaults = UserDefaults(suiteName: "MoreNavigationFixture.\(UUID().uuidString)")!
@@ -71,6 +84,19 @@ struct PresentationHostApp: App {
             model.profiles.setActiveAccountIDs([account.id], for: model.profiles.activeProfileID)
             model.accountsProviders.tokenResolver = { _ in "fixture" }
             model.accountsProviders.reloadAccounts()
+            if trailerLibraries {
+                let libraries: [MediaLibrary] = [
+                    .init(id: "movies", title: "Movies", kind: .movie),
+                    .init(id: "shows", title: "Shows", kind: .series),
+                    .init(id: "festivals", title: "Festival Picks", kind: .movie)
+                ]
+                model.settings.discoveredLibraries.finishRefresh(with: libraries.map {
+                    AggregatedLibrary(
+                        accountID: account.id, accountName: account.userName, serverName: account.server.name,
+                        providerKind: account.server.provider, library: $0
+                    )
+                })
+            }
         } else {
             model = PlozziOSAppModel()
         }
@@ -83,6 +109,11 @@ struct PresentationHostApp: App {
                     ? ParentalPIN.make(pin: "1234", iterations: 1) : nil
             )
             DeveloperModeModel.shared.disable()
+            if ProcessInfo.processInfo.arguments.contains("--all-metadata-providers-enabled") {
+                let deps = model.makeMetadataSettingsDependencies()
+                deps.providers.settings.orderMode = .custom
+                deps.providers.settings.setLists(enabled: deps.baselineOrder, disabled: [])
+            }
         }
         model.settings.density.density = .standard
         model.settings.cardStyle.captions = .default
@@ -138,12 +169,15 @@ struct PresentationHostApp: App {
                 ] + (ProcessInfo.processInfo.arguments.contains("--all-libraries-fixture")
                      ? [NavigationLibraryLayout.allLibrariesKey] : [libraryKey])
             } else if ProcessInfo.processInfo.arguments.contains("--content-in-more") {
-                enabled = [
+                let order = [
                     NavigationLibraryLayout.homeKey, NavigationLibraryLayout.liveTVKey,
                     NavigationLibraryLayout.settingsKey, NavigationLibraryLayout.watchlistKey,
                     NavigationLibraryLayout.searchKey, NavigationLibraryLayout.downloadsKey,
                     NavigationLibraryLayout.upcomingKey
                 ]
+                enabled = ProcessInfo.processInfo.arguments.contains("--live-tv-in-more")
+                    ? order.filter { $0 != NavigationLibraryLayout.liveTVKey } + [NavigationLibraryLayout.liveTVKey]
+                    : order
             } else if ProcessInfo.processInfo.arguments.contains("--profile-rail-fixture") {
                 enabled = [
                     NavigationLibraryLayout.homeKey, NavigationLibraryLayout.watchlistKey,
@@ -492,9 +526,11 @@ private struct CollectionSettingsInteractionFixture: View {
     }
 }
 
-private struct CollectionSettingsProvider: MediaProvider, CapabilityReporting, StreamingQualityProviding {
+struct CollectionSettingsProvider: MediaProvider, CapabilityReporting, StreamingQualityProviding, MusicProvider {
     var includesAllLibrariesFixture = false
     var includesNavigationScrollFixture = false
+    var includesMusic = false
+    var searchPoster: URL?
     let kind: ProviderKind = .plex
     let capabilities: ProviderCapability = [.libraryCollections]
     let session = UserSession(
@@ -509,6 +545,11 @@ private struct CollectionSettingsProvider: MediaProvider, CapabilityReporting, S
         [.init(id: "movies", title: "Movies", kind: .movie)]
             + (includesAllLibrariesFixture ? [.init(id: "shows", title: "Shows", kind: .series)] : [])
     }
+    func musicLibraries() async throws -> [MediaLibrary] {
+        includesMusic ? [.init(id: "music", title: "Music", kind: .folder)] : []
+    }
+    func musicItems(in containerID: String, kind: MusicItemKind, page: PageRequest) async throws -> MusicPage { MusicPage() }
+    func audioPlaybackInfo(for trackID: String, queueContext: [String]?) async throws -> AudioPlaybackRequest { throw AppError.notFound }
     func collections(in libraryID: String, page: PageRequest) async throws -> MediaPage {
         .init(items: [
             .init(id: "weekend", title: "Weekend picks", kind: .collection),
@@ -516,8 +557,9 @@ private struct CollectionSettingsProvider: MediaProvider, CapabilityReporting, S
         ], startIndex: 0, totalCount: 2)
     }
     func collectionMembers(of collectionID: String, page: PageRequest) async throws -> MediaPage {
-        .init(items: [.init(id: "orbit", title: "Orbit", kind: .movie)], startIndex: 0, totalCount: 1)
+        .init(items: [collectionMovie], startIndex: 0, totalCount: 1)
     }
+    private let collectionMovie = MediaItem(id: "orbit", title: "Orbit", kind: .movie)
     func continueWatching(limit: Int) async throws -> [MediaItem] { [] }
     func latest(limit: Int) async throws -> [MediaItem] { [] }
     func items(in containerID: String, kind: MediaItemKind, page: PageRequest) async throws -> MediaPage {
@@ -540,10 +582,13 @@ private struct CollectionSettingsProvider: MediaProvider, CapabilityReporting, S
     func item(id: String) async throws -> MediaItem { throw AppError.notFound }
     func children(of itemID: String) async throws -> [MediaItem] { [] }
     func search(query: String, limit: Int) async throws -> [MediaItem] {
-        guard includesNavigationScrollFixture else { return [] }
+        guard includesNavigationScrollFixture else {
+            return limit > 0 && collectionMovie.title.localizedCaseInsensitiveContains(query) ? [collectionMovie] : []
+        }
         return navigationScrollItems.prefix(limit).map {
             var item = $0
             item.title = "Search \(item.title)"
+            item.posterURL = searchPoster
             return item
         }
     }
@@ -835,6 +880,13 @@ private struct SettingsInteractionFixture: View {
                 }
             } else if ProcessInfo.processInfo.arguments.contains("--settings-interaction-fixture") {
                 PlozziOSSettingsView(appModel: appModel, onClose: {}, systemColorScheme: .dark)
+                    .task {
+                        guard ProcessInfo.processInfo.arguments.contains("--music-navigation-fixture") else { return }
+                        await appModel.music?.availability.probe(
+                            accounts: appModel.accountsProviders.homeAccounts,
+                            visibility: appModel.settings.homeVisibility.visibility
+                        )
+                    }
                     .transformEnvironment(\.horizontalSizeClass) { sizeClass in
                         if ProcessInfo.processInfo.arguments.contains("--compact-settings") {
                             sizeClass = .compact

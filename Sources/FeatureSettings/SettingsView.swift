@@ -1,6 +1,7 @@
 #if os(tvOS)
 import SwiftUI
 import CoreModels
+import OpenSubtitlesService
 import PlozzCoreUI
 import FeatureProfiles
 import TraktService
@@ -328,14 +329,12 @@ public struct SettingsView: View {
         self.navigation = navigation
     }
 
-    /// Whether the active profile includes at least one server that can download
-    /// subtitles (Jellyfin, Emby or Plex). A media-share account can't — it only
-    /// surfaces sidecar files already on the share — so download-only settings are
-    /// hidden for a share-only profile.
+    /// Direct service search also works on shares without a server subtitle catalog.
     private var activeProfileCanDownloadSubtitles: Bool {
         accounts.contains { account in
             isAccountIncludedInActiveProfile(account.id)
-                && (account.server.provider.usesMediaBrowserAPI || account.server.provider == .plex)
+                && (account.server.provider.usesMediaBrowserAPI || [.plex, .silo].contains(account.server.provider)
+                    || (OpenSubtitlesClient.configured != nil && [.mediaShare, .iptv].contains(account.server.provider)))
         }
     }
 
@@ -397,7 +396,13 @@ public struct SettingsView: View {
         }
         .padding(.horizontal, PlozzTheme.Metrics.screenPadding)
         .environment(themeMusic)
+        .environment(playback)
+        .environment(\.cinemaPreviewSupport, cinemaPreviewSupport)
         .task { await reloadLibraries() }
+        .task(id: seer.connectionRevision) {
+            guard !activeProfile.isKids else { return }
+            await seer.prepareRequestSettings()
+        }
         .onAppear { MainThreadStallProbe.context = "settings" }
         .onChange(of: activeProfile.id) { _, _ in
             unlockedProfileID = nil
@@ -419,8 +424,19 @@ public struct SettingsView: View {
         }
     }
 
+    private var cinemaPreviewSupport: CinemaPreviewSettingsSupport? {
+        CinemaPreviewSettingsSupport(
+            isKids: activeProfile.isKids,
+            accounts: accounts.filter { isAccountIncludedInActiveProfile($0.id) },
+            libraries: librariesStore.state, disabledLibraryKeys: homeVisibility.visibility.disabledKeys
+        )
+    }
+
     private var settingsRoot: some View {
-        SettingsSearchTelevisionView(isKids: activeProfile.isKids, wetrakrConfigured: wetrakr.isConfigured) {
+        SettingsSearchTelevisionView(
+            isKids: activeProfile.isKids, wetrakrConfigured: wetrakr.isConfigured,
+            supportsCinemaPreviews: cinemaPreviewSupport != nil
+        ) {
             VStack(alignment: .leading, spacing: 28) {
                 // The active profile's own container comes FIRST. Almost
                 // everything anyone opens Settings to change is in here —
@@ -932,8 +948,8 @@ public struct SettingsView: View {
         case .circadian: authorizedDestination(for: .nightShift)
         case .allScreens: authorizedDestination(for: .allScreens)
         case .navigation: authorizedDestination(for: .navigationLayout)
-        case .heroTrailers:
-            TrailersAndMusicSettingsView(background: heroBackground, themeMusic: themeMusic)
+        case .searchScreen: authorizedDestination(for: .searchScreen)
+        case .heroTrailers: authorizedDestination(for: .trailersAndMusic)
         case .home, .hero, .heroContent, .heroRatings, .heroDiscovery,
              .heroLibraries, .heroCollections, .homeRows, .homeRowStyle, .homeFiltering, .homeLabels, .continueWatching:
             HomeRowsSettingsView(
@@ -1005,6 +1021,8 @@ public struct SettingsView: View {
             )
         case .allScreens:
             AllScreensDetailView(spoilers: spoilers)
+        case .searchScreen:
+            SearchScreenSettingsView()
         case .about:
             ScrollView {
                 VStack(alignment: .leading, spacing: SettingsFormMetrics.controlSpacing) {
@@ -1097,6 +1115,10 @@ public struct SettingsView: View {
                 themeMusic: themeMusic,
                 heroBackground: heroBackground
             )
+        case .trailersAndMusic:
+            TrailersAndMusicSettingsView(
+                background: heroBackground, themeMusic: themeMusic, backIdentifier: "settings-category-back"
+            )
         case .playback, .subtitles:
             PlaybackDetailView(
                 playback: playback,
@@ -1105,6 +1127,7 @@ public struct SettingsView: View {
                 subtitlePolicy: subtitlePolicy,
                 audioPolicy: audioPolicy,
                 canDownloadSubtitles: activeProfileCanDownloadSubtitles,
+                subtitleProfileID: activeProfile.id,
                 section: route == .subtitles ? .subtitles : .playback
             )
         case .subtitleStyle(let liveTV):
@@ -1246,6 +1269,13 @@ public struct SettingsView: View {
                             .padding(.top, 12)
                             .tvOSFocusSection()
                         }
+                    }
+                }
+
+                if syncEnabled, onSetSyncEnabled != nil {
+                    SettingsPanel(title: "Sync on This Device") {
+                        ChannelScheduleSyncToggle { onSyncNow?() }
+                            .modifier(SyncRecoveryDisabled(provider: syncStatusSummary))
                     }
                 }
 
@@ -1465,6 +1495,7 @@ private extension ProfileSettingsCategory {
         switch self {
         case .playback: .playback
         case .subtitles: .subtitles
+        case .trailersAndMusic: .trailersAndMusic
         case .liveTV: .liveTV
         case .libraries: .myLibraries
         case .appearance: .appearance

@@ -76,6 +76,9 @@ struct FocusHostApp: App {
 
     init() {
         firstFrame = SignInFirstFrameRun.requested()
+        if let delay = ProcessInfo.processInfo.environment["PLOZZ_TEST_CONTROLS_DELAY"].flatMap(Double.init) {
+            UserDefaults.standard.register(defaults: [PlaybackControlsDelay.storageKey: delay])
+        }
         if ProcessInfo.processInfo.arguments.contains("--live-root-fixture") {
             URLProtocol.registerClass(SourceSmokeNetworkBlocker.self)
         }
@@ -83,6 +86,15 @@ struct FocusHostApp: App {
 
     var body: some Scene {
         WindowGroup {
+            fixture
+                // Same process-constant tier RootView injects, so
+                // `-PlozzHardwareTier legacy` renders the legacy compositing path.
+                .environment(\.plozzHardwareTier, HardwarePerformanceTier.resolve())
+        }
+    }
+
+    @ViewBuilder
+    private var fixture: some View {
             if let firstFrame {
                 SignInFirstFrameFixture(run: firstFrame)
             } else if ProcessInfo.processInfo.arguments.contains("--tracker-history-import-fixture") {
@@ -111,6 +123,8 @@ struct FocusHostApp: App {
                 DiscReviewFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--detail-information-fixture") {
                 DetailInformationFixture()
+            } else if ProcessInfo.processInfo.arguments.contains("--all-search-scopes") {
+                AllSearchScopesFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--discover-fixture") {
                 DiscoverBrowseFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--profile-pin-transition-fixture") {
@@ -129,10 +143,14 @@ struct FocusHostApp: App {
                 PlaybackFailureFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--setup-picker-fixture") {
                 SetupPickerFixture()
+            } else if ProcessInfo.processInfo.arguments.contains("--added-profile-setup-fixture") {
+                AddedProfileSetupFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--setup-summary-fixture") {
                 SetupSummaryFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--player-presentation-back-fixture") {
                 PlayerPresentationBackFixture()
+            } else if ProcessInfo.processInfo.arguments.contains("--plex-play-startup") {
+                PlexPlayStartupFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--disc-menu-input-fixture") {
                 DiscMenuInputFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--deep-link-resume-fixture") {
@@ -228,7 +246,6 @@ struct FocusHostApp: App {
             } else {
                 Color.black
             }
-        }
     }
 }
 

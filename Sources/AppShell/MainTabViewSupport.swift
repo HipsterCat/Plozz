@@ -126,6 +126,8 @@ func seerRequestResult(_ outcome: SeerRequestOutcome, actingName: String?) -> Me
             return .init()
         case .signInRequired:
             return .failure(title: "Sign in again", message: .copy(reason.userMessage))
+        case .unavailableSelection, .preferenceSaveFailed:
+            return .failure(title: "Request unavailable", message: .copy(reason.userMessage))
         case .noDefaults:
             return .failure(
                 title: "No Default Server",
@@ -490,10 +492,12 @@ private func makePlayerViewModel(
     behavior: SubtitleBehavior,
     style: SubtitleStyle,
     playbackSettings: PlaybackSettings,
+    playbackPreferences: PlaybackPreferencesStore,
     spoilerSettings: SpoilerSettings,
     subtitlePolicy: SubtitlePolicy,
     audioPolicy: AudioPolicy,
     seriesTrackStore: any SeriesTrackPreferenceStoring,
+    subtitleProfileID: String,
     scrobbler: any TraktScrobbling,
     watchBridge: WatchOutboxBridge,
     identitySources: @escaping @Sendable (MediaItem) -> [MediaSourceRef],
@@ -584,11 +588,13 @@ private func makePlayerViewModel(
         spoilerSettings: spoilerSettings,
         seriesTrackStore: seriesTrackStore,
         seriesAccountFallbackID: primaryAccountID,
+        subtitleProfileID: subtitleProfileID,
         startPosition: request.startPosition,
         scrobbler: scrobbler,
         engineFactory: HybridPlayback.engineFactory(
             networkFileResolver: networkFileResolver,
-            authenticatedHTTPResolver: authenticatedHTTPResolver
+            authenticatedHTTPResolver: authenticatedHTTPResolver,
+            playbackPreferences: playbackPreferences
         ),
         authenticatedHTTPResolver: authenticatedHTTPResolver,
         neighborResolver: neighborResolver,
@@ -607,12 +613,12 @@ private func makePlayerViewModel(
                 watchBridge.endWithoutProgress(liveAccountID, liveItemID)
             }
         },
-        onPlaybackStarted: {
+        onPlaybackStarted: { resolved in
             // Guard the streaming server while it plays: a mid-play drain can't
             // disturb/zero its now-playing session. Deferred, not dropped.
             if let liveAccountID {
                 Task { @MainActor in
-                    watchBridge.beginLiveSession(liveAccountID, liveItemID)
+                    watchBridge.beginLiveSession(liveAccountID, resolved.taggingSource(liveAccountID))
                 }
             }
         },
@@ -627,6 +633,7 @@ private func makePlayerViewModel(
         },
         adoptedResolved: adoptedResolved
     )
+    episodeViewModel.enableOnDemandDisplayTransitions()
     episodeViewModel.onSubtitleStyleChanged = onSubtitleStyleChanged
     // What the in-player Cast tab can say about a person beyond their face.
     //
@@ -749,7 +756,7 @@ extension View {
     /// one modifier — auto-advance and player wiring live in a single place.
     func playerHost(
         playRequest: Binding<PlayRequest?>,
-        resumePrompt: Binding<MediaItem?>,
+        resumePrompt: Binding<PlaybackResumeIntent?>,
         pendingPlaylistOrigin: Binding<VideoPlaylistPlaybackOrigin?>,
         accounts: [ResolvedAccount],
         metadataLanguage: @escaping @MainActor @Sendable () -> String,
@@ -759,10 +766,15 @@ extension View {
         behavior: SubtitleBehavior,
         style: SubtitleStyle,
         playbackSettingsModel: PlaybackSettingsModel,
+        circadian: NightShiftSettingsModel,
+        playbackPreferences: PlaybackPreferencesStore,
         spoilerSettings: SpoilerSettings,
         subtitlePolicy: SubtitlePolicy,
         audioPolicy: AudioPolicy,
         seriesTrackStore: any SeriesTrackPreferenceStoring,
+        subtitleProfileID: String,
+        isKids: Bool,
+        disabledLibraryKeys: Set<String>,
         versionPreferences: any VersionPreferenceStoring,
         scrobbler: any TraktScrobbling,
         watchBridge: WatchOutboxBridge,
@@ -774,10 +786,13 @@ extension View {
         onOpenPerson: @escaping (MediaPerson, String?) -> Void,
         /// Leave the film for one of a person's credits (in-player Cast card).
         onOpenTitle: @escaping (MediaItem) -> Void,
+        seer: SeerService,
+        cinemaActions: @escaping CinemaPreviewSession.Actions,
         /// Home's Continue Watching row, for the player's tab.
         continueWatching: @escaping @MainActor () -> [MediaItem] = { [] }
     ) -> some View {
-        playbackPresentation(playRequest: playRequest, resumePrompt: resumePrompt, onResume: { item, startPosition in
+        playbackPresentation(playRequest: playRequest, resumePrompt: resumePrompt, onResume: { intent, startPosition in
+            let item = intent.item
             let origin = pendingPlaylistOrigin.wrappedValue
                 .flatMap { $0.containsSelection(item) ? $0 : nil }
             let playlist: VideoPlaylistPlaybackContext? = origin.flatMap { origin in
@@ -785,11 +800,7 @@ extension View {
                 return VideoPlaylistPlaybackContext(origin: origin, provider: provider)
             }
             pendingPlaylistOrigin.wrappedValue = nil
-            let request = PlayRequest(
-                item: item,
-                startPosition: startPosition,
-                playlist: playlist
-            )
+            guard let request = intent.request(at: startPosition, playlist: playlist) else { return }
             HandoffDiagnostics.emit(
                 "tap RESUME_CHOICE trace=\(request.traceID.uuidString.prefix(8)) "
                     + "item=\(item.id) start=\(Int(startPosition))"
@@ -799,6 +810,24 @@ extension View {
         }) { request in
             PlayerPresentation(
                 request: request,
+                playPreviews: { session, prepared, isCurrent in
+                    let settings = playbackSettingsModel.settings
+                    guard settings.cinemaPreviews.isEnabled else { return }
+                    try await session.playIfNeeded(
+                        before: prepared.item, startPosition: prepared.startPosition,
+                        accounts: accounts, profileID: subtitleProfileID, isKids: isKids,
+                        disabledLibraryKeys: disabledLibraryKeys, settings: settings,
+                        offlineResolver: offlinePlaybackResolver, behavior: behavior, style: style,
+                        subtitlePolicy: subtitlePolicy, audioPolicy: audioPolicy, preferences: playbackPreferences,
+                        factory: HybridPlayback.engineFactory(
+                            networkFileResolver: networkFileResolver, authenticatedHTTPResolver: authenticatedHTTPResolver,
+                            playbackPreferences: playbackPreferences
+                        ),
+                        resolver: authenticatedHTTPResolver, streamingOptions: { _ in nil },
+                        isCurrent: { isCurrent() && playRequest.wrappedValue?.traceID == request.traceID },
+                        actions: cinemaActions
+                    )
+                },
                 make: { request, adopted, continuation in
                     let model = try makePlayerViewModel(
                         for: request,
@@ -810,10 +839,12 @@ extension View {
                         behavior: behavior,
                         style: style,
                         playbackSettings: playbackSettingsModel.settings,
+                        playbackPreferences: playbackPreferences,
                         spoilerSettings: spoilerSettings,
                         subtitlePolicy: subtitlePolicy,
                         audioPolicy: audioPolicy,
                         seriesTrackStore: seriesTrackStore,
+                        subtitleProfileID: subtitleProfileID,
                         scrobbler: scrobbler,
                         watchBridge: watchBridge,
                         identitySources: identitySources,
@@ -823,6 +854,7 @@ extension View {
                         versionPreferences: versionPreferences
                     )
                     model.controls.videoZoom.bindAutoCropFraming(to: playbackSettingsModel, platform: .current)
+                    model.controls.circadian = circadian
                     // Set here rather than inside the factory: leaving the film
                     // is a navigation concern, and navigation lives with the
                     // shell that presented the player, not with the code that
@@ -858,12 +890,13 @@ extension View {
                         isCurrent: { playRequest.wrappedValue?.traceID == request.traceID }
                     )
                 },
-                versionAuthorizationScope: accounts.flatMap {
+                versionAuthorizationScope: [subtitleProfileID, String(isKids)] + disabledLibraryKeys.sorted() + accounts.flatMap {
                     [$0.account.id, $0.provider.session.userID, $0.plexHomeUserID ?? "",
                      $0.credentialRevision.rawValue.uuidString]
                 },
                 playbackSettings: playbackSettingsModel.settings
             )
+            .seerRequestDestination(seer)
         }
     }
 }

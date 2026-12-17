@@ -3,6 +3,190 @@ import XCTest
 
 @MainActor
 final class PlayerLayoutInteractionTests: XCTestCase {
+    func testVolumeBoostStaysOpenAndChecksOnlyAppliedLevels() {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.PresentationHost")
+        defer {
+            app.terminate()
+            XCUIDevice.shared.orientation = .portrait
+        }
+        app.launchArguments = ["--player-layout-fixture", "--live-player", "--populated-player", "--boost-menu",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            XCUIDevice.shared.orientation = orientation
+            app.launch()
+            XCTAssertTrue(app.buttons["live-channel-close"].waitForExistence(timeout: 10))
+            func openBoost() {
+                let separate = app.frame.width > app.frame.height
+                let opener = app.buttons[separate ? "live-channel-audio" : "live-channel-playback-options"]
+                XCTAssertTrue(opener.waitForExistence(timeout: 5))
+                opener.tap()
+                if !separate { app.buttons["Audio"].tap() }
+                app.buttons["Volume Boost"].tap()
+            }
+            openBoost()
+            let off = app.buttons["Off"]
+            XCTAssertTrue(off.wait(for: \.isSelected, toEqual: true, timeout: 5))
+            app.buttons["25%"].tap()
+            XCTAssertTrue(off.isSelected)
+            XCTAssertFalse(app.buttons["25%"].isSelected)
+            for (choice, previous) in [("50%", "Off"), ("300%", "50%"), ("Off", "300%")] {
+                app.buttons[choice].tap()
+                XCTAssertTrue(app.buttons[choice].wait(for: \.isSelected, toEqual: true, timeout: 5))
+                XCTAssertFalse(app.buttons[previous].isSelected)
+            }
+            if orientation.isLandscape {
+                app.buttons["100%"].tap()
+                let alert = app.alerts.firstMatch
+                XCTAssertTrue(alert.waitForExistence(timeout: 5))
+                alert.buttons["Use Volume Boost"].tap()
+                XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+                XCTAssertTrue(off.waitForNonExistence(timeout: 5))
+                openBoost()
+                XCTAssertTrue(app.buttons["100%"].wait(for: \.isSelected, toEqual: true, timeout: 5))
+            } else {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5)).tap()
+                XCTAssertTrue(off.waitForNonExistence(timeout: 5))
+            }
+            app.terminate()
+        }
+    }
+
+    func testCircadianPictureChangesWhileWarmthAndDimnessChoicesStayOpen() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.PresentationHost")
+        defer { app.terminate() }
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = ["--player-layout-fixture", "--playback-menu", "--white-video",
+                               "--circadian-schedule", "--circadian-always-on",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let more = app.buttons.matching(NSPredicate(
+            format: "identifier IN %@", ["player-playback-options", "player-settings"]
+        )).firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        more.tap()
+        app.buttons["Circadian Mode"].tap()
+        let picture = CGRect(x: 8, y: app.frame.midY, width: 6, height: 6)
+        func pictureLevel() throws -> Double {
+            try brightness(XCUIScreen.main.screenshot().image, in: picture, screen: app.frame)
+        }
+        for (title, first, second) in [("Warmth", "Toasty", "Roasting"), ("Dimness", "Low", "Dark")] {
+            let submenu = app.collectionViews.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+            submenu.tap()
+            let lighter = app.buttons[first]
+            let darker = app.buttons[second]
+            lighter.tap()
+            XCTAssertTrue(lighter.wait(for: \.isSelected, toEqual: true, timeout: 5))
+            let before = try pictureLevel()
+            darker.tap()
+            XCTAssertTrue(darker.wait(for: \.isSelected, toEqual: true, timeout: 5))
+            XCTAssertFalse(lighter.isSelected)
+            let after = try pictureLevel()
+            XCTAssertLessThan(after, before - 0.01, "\(title) must affect the picture while its choices are open")
+            lighter.tap()
+            XCTAssertTrue(lighter.wait(for: \.isSelected, toEqual: true, timeout: 5))
+            XCTAssertFalse(darker.isSelected)
+            XCTAssertGreaterThan(try pictureLevel(), after + 0.01)
+            submenu.tap()
+        }
+    }
+
+    func testCircadianSelectionShowsSettingsOnlyWhenOnAndPreservesTheSchedule() {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.PresentationHost")
+        defer { app.terminate() }
+        app.launchArguments = ["--player-layout-fixture", "--populated-player", "--video",
+                               "--capture-player-landscape", "--circadian-schedule",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        func captureSchedule(_ name: String) {
+            capture(app, name: name)
+            let hierarchy = XCTAttachment(string: app.debugDescription)
+            hierarchy.name = "\(name) hierarchy"
+            hierarchy.lifetime = .keepAlways
+            add(hierarchy)
+        }
+        func row(_ title: String) -> XCUIElement {
+            app.collectionViews.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+        }
+        func openCircadian() {
+            let more = app.buttons["player-settings"]
+            XCTAssertTrue(more.waitForExistence(timeout: 10))
+            more.tap()
+            let circadian = row("Circadian Mode")
+            XCTAssertTrue(circadian.waitForExistence(timeout: 5))
+            circadian.tap()
+        }
+        openCircadian()
+        let on = row("On")
+        let off = row("Off")
+        let schedule = row("Schedule")
+        XCTAssertTrue(off.waitForExistence(timeout: 5))
+        XCTAssertLessThan(on.frame.midY, off.frame.midY)
+        XCTAssertFalse(schedule.exists)
+        XCTAssertFalse(row("Warmth").exists)
+        XCTAssertFalse(row("Dimness").exists)
+        captureSchedule("Circadian Off selections")
+        on.tap()
+        XCTAssertTrue(schedule.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(schedule.frame.midY, off.frame.midY)
+        captureSchedule("Circadian On with settings")
+        let dimness = row("Dimness")
+        if !dimness.isHittable {
+            let origin = off.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.75))
+            origin.press(forDuration: 0.05, thenDragTo: origin.withOffset(.init(dx: 0, dy: -app.frame.height * 0.42)))
+        }
+        XCTAssertTrue(dimness.isHittable)
+        captureSchedule("Circadian settings list")
+        if !schedule.isHittable {
+            let origin = dimness.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5))
+            origin.press(forDuration: 0.05, thenDragTo: origin.withOffset(.init(dx: 0, dy: app.frame.height * 0.3)))
+        }
+        XCTAssertTrue(schedule.label.contains("Auto"), schedule.label)
+        schedule.tap()
+        XCTAssertTrue(row("Location").waitForExistence(timeout: 5), app.debugDescription)
+        captureSchedule("Automatic schedule in the player menu")
+        row("Manual").tap()
+        let start = row("Turns on")
+        XCTAssertTrue(start.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(row("Turns off").isHittable)
+        XCTAssertFalse(app.navigationBars["Schedule"].exists)
+        captureSchedule("Manual schedule in the player menu")
+        start.tap()
+        let quarterHour = app.buttons["+15 min"].firstMatch
+        XCTAssertTrue(quarterHour.waitForExistence(timeout: 5), app.debugDescription)
+        quarterHour.tap()
+        quarterHour.tap()
+        XCTAssertTrue(start.label.contains("8:30"), start.label)
+        captureSchedule("Adjusting the start time in the player menu")
+        start.tap()
+        let end = row("Turns off")
+        XCTAssertTrue(end.waitForExistence(timeout: 5))
+        end.tap()
+        app.buttons["+1 min"].firstMatch.tap()
+        XCTAssertTrue(end.label.contains("6:01"), end.label)
+        captureSchedule("Adjusting the end time in the player menu")
+        end.tap()
+        XCTAssertTrue(start.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(start.isHittable)
+        XCTAssertTrue(end.isHittable)
+        XCTAssertTrue(start.label.contains("8:30"), start.label)
+        XCTAssertTrue(end.label.contains("6:01"), end.label)
+        XCTAssertFalse(app.navigationBars["Schedule"].exists)
+        captureSchedule("Updated manual schedule over video")
+        app.coordinate(withNormalizedOffset: .init(dx: 0.05, dy: 0.5)).tap()
+        openCircadian()
+        off.tap()
+        XCTAssertTrue(schedule.waitForNonExistence(timeout: 5))
+        on.tap()
+        XCTAssertTrue(schedule.waitForExistence(timeout: 5))
+        XCTAssertTrue(schedule.label.contains("Manual"), schedule.label)
+        XCTAssertTrue(schedule.label.contains("8:30"), schedule.label)
+        XCTAssertTrue(schedule.label.contains("6:01"), schedule.label)
+        captureSchedule("Saved manual schedule after re-enabling Circadian")
+    }
+
     func testContinueWatchingArtworkAndPaddingSelectTheCard() {
         assertContinueWatchingCardTaps(options: [])
     }
@@ -211,7 +395,7 @@ final class PlayerLayoutInteractionTests: XCTestCase {
                 }, object: nil)], timeout: 10)
                 let names = live
                     ? ["live-channel-previous", "live-channel-play-pause", "live-channel-next"]
-                    : ["Skip backward", "Play", "Skip forward"]
+                    : ["Jump back", "Play", "Jump forward"]
                 let frames = names.map { app.buttons[$0].frame }
                 let info = app.buttons[live ? "live-channel-info" : "Info"]
                 XCTAssertTrue(info.exists)
@@ -242,6 +426,25 @@ final class PlayerLayoutInteractionTests: XCTestCase {
                 attachMeasurements(["window \(app.frame)", "close \(close.frame)", "info \(info.frame)", "center \(frames)"])
                 app.terminate()
             }
+        }
+    }
+
+    func testLiveStartsHiddenAndAllowsOpeningAndUsingControlsAtAnyDelay() {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.PresentationHost")
+        defer { app.terminate() }
+        app.launchArguments = ["--player-layout-fixture", "--live-presentation-row", "--capture-player-landscape"]
+        for delay in ["0", "0.25", "10"] {
+            app.launchEnvironment["PLOZZ_TEST_CONTROLS_DELAY"] = delay
+            app.launch()
+            let transport = app.buttons["live-channel-play-pause"]
+            XCTAssertTrue(app.buttons["fullscreen-row-probe"].waitForExistence(timeout: 10))
+            XCTAssertFalse(transport.exists)
+            app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.3)).tap()
+            XCTAssertTrue(transport.waitForExistence(timeout: 3))
+            app.buttons["fullscreen-row-probe"].tap()
+            XCTAssertTrue(app.buttons["preview-row-probe"].waitForExistence(timeout: 3))
+            app.terminate()
         }
     }
 
@@ -277,6 +480,77 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         XCTAssertEqual(previewFrame.minY, viewport.minY, accuracy: 1)
     }
 
+    func testLevelMetersKeepEqualEdgeInsetsInBothLandscapeRotations() throws {
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.PresentationHost")
+        defer { app.terminate() }
+        var previousInset: CGFloat?
+        for mask in ["--capture-player-landscape", "--capture-player-landscape-left"] {
+            app.launchArguments = ["--player-layout-fixture", "--player-level-meters", mask]
+            app.launch()
+            let meters = app.descendants(matching: .any).matching(identifier: "player-gesture-level-value")
+            let brightness = meters.matching(NSPredicate(format: "label == %@", "Brightness")).firstMatch
+            let volume = meters.matching(NSPredicate(format: "label == %@", "Volume")).firstMatch
+            XCTAssertTrue(brightness.waitForExistence(timeout: 10))
+            XCTAssertTrue(volume.waitForExistence(timeout: 5))
+            let viewport = app.windows.firstMatch.frame
+            XCTAssertGreaterThan(viewport.width, viewport.height)
+            let left = brightness.frame.minX - viewport.minX
+            let right = viewport.maxX - volume.frame.maxX
+            XCTAssertEqual(left, right, accuracy: 1)
+            if let previousInset { XCTAssertEqual(left, previousInset, accuracy: 1) }
+            if viewport.size == CGSize(width: 678, height: 466) || viewport.size == CGSize(width: 951, height: 669) {
+                XCTAssertEqual(left, 8, accuracy: 1)
+            }
+            previousInset = left
+            attachMeasurements(["Window: \(viewport)", "Brightness: \(brightness.frame)", "Volume: \(volume.frame)"])
+            app.terminate()
+        }
+    }
+
+    func testOpeningInfoWithAMatchedSongKeepsTheVideoAndTabsInTheViewport() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.PresentationHost")
+        defer { app.terminate() }
+        for mask in ["--capture-player-landscape", "--capture-player-landscape-left"] {
+            app.launchArguments = ["--player-layout-fixture", "--matched-player-song", "--video", mask]
+            app.launch()
+            let info = app.buttons["Info"]
+            XCTAssertTrue(info.waitForExistence(timeout: 10))
+            let viewport = app.windows.firstMatch.frame
+            let originalInfo = info.frame
+            let video = app.descendants(matching: .any)["fixture-video-surface"].firstMatch
+            XCTAssertTrue(video.exists)
+            let originalVideo = video.frame
+            XCTAssertEqual(originalVideo.width, viewport.width, accuracy: 1)
+            XCTAssertEqual(originalVideo.height, viewport.height, accuracy: 1)
+            let close = app.buttons["Close player"].frame
+            let timeline = app.descendants(matching: .any)["player-timeline"].firstMatch.frame
+            app.buttons["Recognize song"].tap()
+            info.tap()
+            let song = app.descendants(matching: .any)["player-song"].firstMatch
+            XCTAssertTrue(song.waitForExistence(timeout: 5))
+            attachMeasurements(["Window: \(viewport)", "Video: \(originalVideo) -> \(video.frame)",
+                                "Info: \(originalInfo) -> \(info.frame)", "Song: \(song.frame)",
+                                "Close: \(close)", "Timeline: \(timeline)"])
+            XCTAssertEqual(video.frame, originalVideo)
+            XCTAssertEqual(info.frame.minX, originalInfo.minX, accuracy: 1)
+            XCTAssertTrue(viewport.contains(song.frame))
+            for button in [info, song, app.buttons["Restart"], app.buttons["Playback Info"]] {
+                XCTAssertTrue(button.isHittable, button.debugDescription)
+            }
+            XCTAssertLessThanOrEqual(app.buttons["Next Episode"].frame.maxX, song.frame.minX)
+            if viewport.size == CGSize(width: 951, height: 669) {
+                XCTAssertEqual(timeline.minX - viewport.minX, 21, accuracy: 1)
+                XCTAssertEqual(viewport.maxX - timeline.maxX, 21, accuracy: 1)
+            }
+            info.tap()
+            XCTAssertTrue(song.waitForNonExistence(timeout: 5))
+            XCTAssertEqual(video.frame, originalVideo)
+            XCTAssertEqual(info.frame.minX, originalInfo.minX, accuracy: 1)
+            app.terminate()
+        }
+    }
+
     func testLandscapePlayerMarginsInBothRotations() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
         continueAfterFailure = false
@@ -295,7 +569,7 @@ final class PlayerLayoutInteractionTests: XCTestCase {
                 app.launch()
                 XCTAssertTrue(close.waitForExistence(timeout: 10))
                 wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                    app.frame.width > app.frame.height && options.exists && close.frame.minY < 40
+                    app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height && options.exists && close.frame.minY < 40
                 }, object: nil)], timeout: 10)
                 if live {
                     let bar = app.descendants(matching: .any)["live-channel-timeline-scrubber"].firstMatch
@@ -308,8 +582,8 @@ final class PlayerLayoutInteractionTests: XCTestCase {
                 let audio = app.buttons["\(prefix)-audio"]
                 let subtitles = app.buttons["\(prefix)-subtitles"]
                 let rate = app.buttons["\(prefix)-playback-speed"]
-                let row = live ? [app.buttons["live-channel-go-live"], audio, subtitles, options]
-                    : [audio, subtitles, rate, options]
+                let row = live ? [app.buttons["live-channel-go-live"], subtitles, audio, options]
+                    : [subtitles, audio, options]
                 for (first, next) in zip(row, row.dropFirst()) {
                     XCTAssertTrue(first.isHittable && next.isHittable)
                     XCTAssertGreaterThanOrEqual(first.frame.width, 44)
@@ -317,9 +591,8 @@ final class PlayerLayoutInteractionTests: XCTestCase {
                     XCTAssertLessThanOrEqual(first.frame.maxX, next.frame.minX + 1)
                     XCTAssertEqual(first.frame.midY, next.frame.midY, accuracy: 1)
                 }
-                if live { XCTAssertFalse(rate.exists) }
-                else { XCTAssertEqual(rate.value as? String, "1×") }
-                let viewport = app.frame
+                XCTAssertFalse(rate.exists)
+                let viewport = app.windows.firstMatch.frame
                 let leading = timeline.frame.minX - viewport.minX
                 let trailing = viewport.maxX - timeline.frame.maxX
                 let elements = app.descendants(matching: .any)
@@ -349,6 +622,8 @@ final class PlayerLayoutInteractionTests: XCTestCase {
                 } else {
                     if viewport.size == CGSize(width: 956, height: 440) {
                         XCTAssertEqual(leading, 62, accuracy: 1)
+                    } else if viewport.size == CGSize(width: 951, height: 669) {
+                        XCTAssertEqual(leading, 21, accuracy: 1)
                     }
                     XCTAssertEqual(leading, trailing, accuracy: 1)
                     XCTAssertEqual(close.frame.minX, timeline.frame.minX, accuracy: 1)
@@ -374,7 +649,7 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         }
     }
 
-    func testRotatingMovieKeepsQualityAccessibleAndMovesSpeedIntoPortraitMenu() throws {
+    func testRotatingMovieKeepsSpeedAndQualityInMore() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.PresentationHost")
         defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
@@ -392,11 +667,7 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         app.launch()
         let more = app.buttons["player-settings"]
         XCTAssertTrue(more.waitForExistence(timeout: 10))
-        let rate = app.buttons["player-playback-speed"]
-        rate.tap()
-        app.buttons["1.25×"].tap()
-        wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1.25×"), object: rate)],
-             timeout: 3)
+        XCTAssertFalse(app.buttons["player-playback-speed"].exists)
         func frame(_ name: String) throws {
             let image = uprightImage(XCUIScreen.main.screenshot().image, screen: app.frame)
             let attachment = XCTAttachment(data: try XCTUnwrap(image.pngData()), uniformTypeIdentifier: "public.png")
@@ -407,6 +678,17 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         try frame("Movie landscape closed")
         let top = more.frame.minY
         more.tap()
+        let speed = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Playback Speed'")).firstMatch
+        XCTAssertTrue(speed.waitForExistence(timeout: 3))
+        speed.tap()
+        let preset = app.buttons["1.25×"]
+        XCTAssertTrue(preset.waitForExistence(timeout: 3))
+        try frame("Movie landscape Speed submenu")
+        preset.tap()
+        XCTAssertTrue(preset.waitForNonExistence(timeout: 3))
+        more.tap()
+        XCTAssertTrue(speed.waitForExistence(timeout: 3))
+        XCTAssertTrue(speed.label.contains("1.25×"))
         let quality = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Quality'")).firstMatch
         XCTAssertTrue(quality.waitForExistence(timeout: 3))
         XCTAssertTrue(quality.label.contains("1080p · 8 Mbps"))
@@ -418,7 +700,11 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         XCTAssertTrue(currentQuality.isSelected)
         try frame("Movie landscape Quality submenu")
         let advanced = app.buttons["Advanced…"]
-        XCTAssertTrue(advanced.isHittable, "The editor should be reachable without scrolling on this display.")
+        if app.frame.height < 440, !advanced.isHittable {
+            let start = app.buttons["480p · 1 Mbps"].coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(.init(dx: 0, dy: -110)))
+        }
+        XCTAssertTrue(advanced.wait(for: \.isHittable, toEqual: true, timeout: 3))
         advanced.tap()
         XCTAssertTrue(app.navigationBars["Streaming quality"].waitForExistence(timeout: 5))
         app.buttons["Cancel"].tap()
@@ -430,10 +716,10 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         }
         let portrait = app.buttons["player-playback-options"]
         XCTAssertTrue(portrait.waitForExistence(timeout: 5))
-        XCTAssertFalse(rate.exists)
+        XCTAssertFalse(app.buttons["player-playback-speed"].exists)
         XCTAssertFalse(app.buttons["player-audio"].exists || app.buttons["player-subtitles"].exists)
         portrait.tap()
-        XCTAssertTrue(app.buttons["Playback Speed"].waitForExistence(timeout: 5))
+        XCTAssertTrue(speed.waitForExistence(timeout: 5))
     }
 
     func testLandscapePlayerCaptureFillsPhoneDisplay() throws {
@@ -617,7 +903,7 @@ final class PlayerLayoutInteractionTests: XCTestCase {
                 XCTAssertTrue(options.waitForExistence(timeout: 10))
                 options.tap()
                 XCTAssertTrue(app.buttons["Zoom"].waitForExistence(timeout: 5))
-                let speed = app.buttons[landscape ? "player-playback-speed" : "Playback Speed"]
+                let speed = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Playback Speed'")).firstMatch
                 if !landscape { XCTAssertTrue(app.buttons["Audio"].exists) }
                 XCTAssertFalse(app.buttons["Playback Sync"].exists)
                 capture(app, name: "Plozz native menu \(appearance) \(backdrop) video")
@@ -631,7 +917,6 @@ final class PlayerLayoutInteractionTests: XCTestCase {
                     XCTAssertGreaterThan(ink.width, 80, "The native menu's title must retain light ink.")
                     XCTAssertLessThan(ink.height, interior.height - 2, "Measure label ink, not a pale menu background.")
                 }
-                if landscape { app.coordinate(withNormalizedOffset: .init(dx: 0.1, dy: 0.2)).tap() }
                 speed.tap()
                 app.buttons["Custom…"].tap()
                 XCTAssertTrue(app.navigationBars["Playback Speed"].waitForExistence(timeout: 5))
@@ -730,7 +1015,7 @@ final class PlayerLayoutInteractionTests: XCTestCase {
             let scrubber = app.descendants(matching: .any)["player-timeline-scrubber"].firstMatch
             let original = scrubber.frame
             XCTAssertTrue(app.buttons["player-timeline-end-time"].exists)
-            for label in ["Close player", "Play", "Skip backward", "Skip forward", "Subtitles", "Info", "Cast"] {
+            for label in ["Close player", "Play", "Jump back", "Jump forward", "Subtitles", "Info", "Cast"] {
                 XCTAssertFalse(app.buttons[label].exists, "\(label) must not remain accessible while scrubbing.")
             }
             XCTAssertFalse(app.staticTexts["Wayward"].exists)
@@ -912,7 +1197,7 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 10))
         capture(app, name: "Plozz light controls over white video")
         let image = XCUIScreen.main.screenshot().image
-        for name in ["Play", "Skip backward", "Skip forward"] {
+        for name in ["Play", "Jump back", "Jump forward"] {
             let ink = try visibleBounds(image, in: app.buttons[name].frame.insetBy(dx: 12, dy: 12),
                                         screen: app.frame, threshold: 230)
             XCTAssertGreaterThan(ink.width, 20, "\(name) must retain visible white ink over bright video.")
@@ -936,7 +1221,7 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         }, object: nil)], timeout: 10)
         capture(app, name: "Native player landscape")
         var measurements: [String] = []
-        for name in ["Close player", "Skip backward", "Play", "Skip forward", "Info", "Cast", "Episodes", "Playlist", "Subtitles"] {
+        for name in ["Close player", "Jump back", "Play", "Jump forward", "Info", "Cast", "Episodes", "Playlist", "Subtitles"] {
             let button = app.buttons[name]
             XCTAssertTrue(button.exists, name)
             measurements.append("\(name): \(button.frame)")
@@ -948,8 +1233,8 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         XCTAssertEqual(play.midX, app.frame.midX, accuracy: 1)
         XCTAssertEqual(play.midY, app.frame.midY, accuracy: 1)
         XCTAssertEqual(play.width, compact ? 44 : 92, accuracy: 1)
-        XCTAssertEqual(app.buttons["Skip backward"].frame.midX, play.midX - (compact ? 64 : 146), accuracy: 1)
-        XCTAssertEqual(app.buttons["Skip forward"].frame.midX, play.midX + (compact ? 64 : 146), accuracy: 1)
+        XCTAssertEqual(app.buttons["Jump back"].frame.midX, play.midX - (compact ? 64 : 146), accuracy: 1)
+        XCTAssertEqual(app.buttons["Jump forward"].frame.midX, play.midX + (compact ? 64 : 146), accuracy: 1)
         XCTAssertGreaterThanOrEqual(
             app.descendants(matching: .any)["player-timeline-scrubber"].firstMatch.frame.height, 44
         )
@@ -973,15 +1258,15 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         }, object: nil)], timeout: 10)
         capture(app, name: "Native player portrait")
         XCTAssertEqual(app.buttons["Play"].frame.midY, app.frame.midY, accuracy: 1)
-        XCTAssertTrue(app.buttons["Skip backward"].isHittable)
-        XCTAssertTrue(app.buttons["Skip forward"].isHittable)
+        XCTAssertTrue(app.buttons["Jump back"].isHittable)
+        XCTAssertTrue(app.buttons["Jump forward"].isHittable)
         XCTAssertTrue(app.buttons["Subtitles"].isHittable)
         XCTAssertTrue(app.buttons["player-playback-options"].isHittable)
         if app.frame.size == CGSize(width: 440, height: 956) {
             XCTAssertEqual(app.buttons["Close player"].frame.minX, 21, accuracy: 1)
             XCTAssertEqual(app.buttons["Close player"].frame.minY, 62, accuracy: 1)
-            XCTAssertEqual(app.buttons["Skip backward"].frame.midX, 103, accuracy: 1)
-            XCTAssertEqual(app.buttons["Skip forward"].frame.midX, 337, accuracy: 1)
+            XCTAssertEqual(app.buttons["Jump back"].frame.midX, 103, accuracy: 1)
+            XCTAssertEqual(app.buttons["Jump forward"].frame.midX, 337, accuracy: 1)
             XCTAssertEqual(app.buttons["Info"].frame.minX, 21, accuracy: 1)
             XCTAssertEqual(app.buttons["Info"].frame.minY, 878, accuracy: 1)
             XCTAssertEqual(app.descendants(matching: .any)["player-timeline"].firstMatch.frame.midY, 859, accuracy: 1)
@@ -1016,7 +1301,7 @@ final class PlayerLayoutInteractionTests: XCTestCase {
         for (left, right) in zip(tabs, tabs.dropFirst()) {
             XCTAssertEqual(right.frame.minX - left.frame.maxX, 8, accuracy: 1)
         }
-        attachMeasurements(["Portrait"] + ["Close player", "Skip backward", "Play", "Skip forward", "Info", "Cast", "Episodes", "Playlist", "Subtitles"]
+        attachMeasurements(["Portrait"] + ["Close player", "Jump back", "Play", "Jump forward", "Info", "Cast", "Episodes", "Playlist", "Subtitles"]
             .map { "\($0): \(app.buttons[$0].frame)" })
     }
 

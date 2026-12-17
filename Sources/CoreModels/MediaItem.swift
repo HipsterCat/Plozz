@@ -302,6 +302,12 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
     public var runtime: TimeInterval?
     /// Saved resume position in seconds.
     public var resumePosition: TimeInterval?
+    /// The server returned this card in its Continue Watching or Next Up feed.
+    /// A catalog item's progress alone is not evidence of feed membership.
+    public var isServerWatchHistoryMember = false
+    /// Only the physical source at the top of this merged Home card supplies its history.
+    /// Recomputed from the active viewer's playback origin, not persisted in the launch snapshot.
+    public var usesPlaybackOriginForHistory = false
     /// Fractional watched progress in `0...1`, if the backend reports it.
     public var playedPercentage: Double?
     /// Provider/library-reported unfinished episodes for a series or season.
@@ -413,6 +419,14 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
     /// stream metadata (e.g. rows/cards) and for containers (series/season) that
     /// have no single media file.
     public var mediaInfo: MediaSourceMetadata?
+
+    /// A catalog read can omit file choices. Only a matching viewer/item revision
+    /// can reuse previously resolved choices for display, never to authorize Play.
+    public enum FilePresentationEvidence: Codable, Hashable, Sendable {
+        case catalog(String)
+        case resolved(String)
+    }
+    public var filePresentationEvidence: FilePresentationEvidence?
 
     /// The `Account.id` this item was fetched from, stamped by the Home/Search
     /// aggregator when content from several providers is merged into one row.
@@ -553,7 +567,8 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
     /// from a remote/Tailscale library still plays from a same-LAN copy when one
     /// exists. `false` for every non-picked item (Home / Search / auto default).
     public var explicitSourceSelection: Bool
-    /// Transient proof of a manual file choice, separate from a pinned server or edition.
+    /// Transient proof of a manual file choice. For a single-file edition, the
+    /// account and item identify the file without a provider media-source ID.
     public var explicitVersionSelection: Bool = false
     public init(
         id: String,
@@ -739,13 +754,14 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
         case librarySortValues
         case familyGuidance
         case seriesID, seasonID, runtime, resumePosition, playedPercentage, unwatchedEpisodeCount, isPlayed, hasBeenPlayed
+        case isServerWatchHistoryMember
         case posterURL, primaryImageAspectRatio, seriesPosterURL, backdropURL, heroBackdropURL
         case fallbackArtworkURL, logoURL, ratings, providerIDs, metadataProvenance
         case usesProviderRatings
         case discoverySources
         case discoveryURLs
         case allowsTitleBasedMetadataMatching
-        case artworkSelections, mediaInfo
+        case artworkSelections, mediaInfo, filePresentationEvidence
         case availability, locallyValidatedPlayableSource
         case downloadProgress, hasRequestDownloadActivity
         case sourceAccountID, artworkSourceAccountIDsByURL, artworkMetadataSourcesByURL
@@ -802,6 +818,7 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
         seasonID = try container.decodeIfPresent(String.self, forKey: .seasonID)
         runtime = try container.decodeIfPresent(TimeInterval.self, forKey: .runtime)
         resumePosition = try container.decodeIfPresent(TimeInterval.self, forKey: .resumePosition)
+        isServerWatchHistoryMember = try container.decodeIfPresent(Bool.self, forKey: .isServerWatchHistoryMember) ?? false
         playedPercentage = try container.decodeIfPresent(Double.self, forKey: .playedPercentage)
         unwatchedEpisodeCount = try container.decodeIfPresent(Int.self, forKey: .unwatchedEpisodeCount)
         isPlayed = try container.decodeIfPresent(Bool.self, forKey: .isPlayed) ?? false
@@ -878,6 +895,7 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
         downloadProgress = try container.decodeIfPresent(Double.self, forKey: .downloadProgress)
         hasRequestDownloadActivity = try container.decodeIfPresent(Bool.self, forKey: .hasRequestDownloadActivity)
         mediaInfo = try container.decodeIfPresent(MediaSourceMetadata.self, forKey: .mediaInfo)
+        filePresentationEvidence = try container.decodeIfPresent(FilePresentationEvidence.self, forKey: .filePresentationEvidence)
         sourceAccountID = try container.decodeIfPresent(String.self, forKey: .sourceAccountID)
         artworkLookupSubject = try container.decodeIfPresent(ArtworkLookupSubject.self, forKey: .artworkLookupSubject)
         artworkSourceAccountIDsByURL = try container.decodeIfPresent(
@@ -1033,9 +1051,11 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
     }
 
     public func artworkMetadataSource(for url: URL) -> MetadataSource? {
-        if let source = artworkMetadataSourcesByURL[SyncURLSanitizer.sanitize(url).absoluteString] {
+        if !artworkMetadataSourcesByURL.isEmpty,
+           let source = artworkMetadataSourcesByURL[SyncURLSanitizer.sanitize(url).absoluteString] {
             return source
         }
+        guard !metadataProvenance.isEmpty else { return nil }
         let fields: [(URL?, MetadataField)] = [
             (posterURL, .posterURL), (seriesPosterURL, .posterURL),
             (backdropURL, .backdropURL), (heroBackdropURL, .backdropURL),
@@ -1106,6 +1126,10 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
     /// aggregator to stamp merged rows with their owning account.
     public func taggingSource(_ accountID: String) -> MediaItem {
         var copy = self
+        if let sourceAccountID, sourceAccountID != accountID {
+            copy.isServerWatchHistoryMember = false
+            copy.usesPlaybackOriginForHistory = false
+        }
         copy.sourceAccountID = accountID
         copy.recordArtworkSource(
             accountID: accountID,
@@ -1285,6 +1309,12 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
             return self
         }
         var copy = self
+        let sameItem = source.accountID == sourceAccountID && source.itemID == id
+        if !sameItem {
+            copy.isServerWatchHistoryMember = false
+            copy.usesPlaybackOriginForHistory = false
+        }
+        copy.libraryID = sameItem ? (libraryID ?? source.libraryID) : source.libraryID
         copy.id = source.itemID
         copy.sourceAccountID = source.accountID
         copy.selectedSourceAccountID = source.accountID
@@ -1320,11 +1350,12 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
                $0.id == versionID || $0.playbackMediaSourceID == versionID
            }) {
             copy.selectedVersionID = selected.playbackMediaSourceID
+            copy.explicitVersionSelection = explicit
             if let metadata = selected.sourceMetadata { copy.mediaInfo = metadata }
         } else {
             copy.selectedVersionID = nil
+            copy.explicitVersionSelection = false
         }
-        copy.explicitVersionSelection = explicit && copy.selectedVersionID != nil
         // Keep proof of an explicit target through the later live-source router,
         // even when the identity index has not learned this physical edition yet.
         if explicit, !copy.sources.contains(where: { $0.id == source.id }) {
@@ -1355,7 +1386,12 @@ public struct MediaItem: Codable, Hashable, Identifiable, Sendable {
         versionID: String?,
         explicit: Bool = false
     ) -> MediaItem {
-        let routed = routedForPlayback(item: item, sources: sources, activeAccountID: activeAccountID, versionID: versionID, explicit: explicit)
+        var routed = routedForPlayback(item: item, sources: sources, activeAccountID: activeAccountID, versionID: versionID, explicit: explicit)
+        if item.usesPlaybackOriginForHistory {
+            // Routing chooses the stream, not a different resume point from the one on Home.
+            routed.resumePosition = item.resumePosition
+            return routed
+        }
         // Resume reconciliation: whichever server backs the chosen stream, seek to
         // the cross-server FURTHEST progress so best-source routing can't rewind
         // playback to 0 when the merged card shows progress made on another server.

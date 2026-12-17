@@ -272,7 +272,11 @@ public enum SeriesEpisodeEntry {
     ) -> MediaItem? {
         let requested = initialEpisode ?? (initialSeasonID == nil ? resumeEpisode : nil)
         guard let loaded = episode(matching: requested, in: episodes) else { return nil }
-        return DetailPlaybackSelection.applyingResumeItem(resumeEpisode, to: loaded)
+        let resolved = DetailPlaybackSelection.applyingResumeItem(resumeEpisode, to: loaded)
+        // A completion can reach the open page before the server replaces its
+        // resume pointer. Only an explicit episode entry should keep that target.
+        if initialEpisode == nil, resolved.isPlayed { return nil }
+        return resolved
     }
 
     /// Only a real episode on the currently selected source can seed Play before
@@ -311,7 +315,9 @@ public enum SeriesEpisodeEntry {
         in episodes: [MediaItem]
     ) -> MediaItem? {
         guard let initialEpisode else { return nil }
-        if let exact = episodes.first(where: { $0.id == initialEpisode.id }) {
+        if let exact = episodes.first(where: {
+            $0.sourceAccountID == initialEpisode.sourceAccountID && $0.id == initialEpisode.id
+        }) {
             return exact
         }
         if let season = initialEpisode.seasonNumber,

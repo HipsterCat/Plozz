@@ -26,6 +26,39 @@ final class SettingsInteractionTests: XCTestCase {
         verifyNavigationRetention(directPresentation: false)
     }
 
+    func testReselectingSearchFocusesTheExistingField() {
+        for opaque in [false, true] {
+            launchNavigation(arguments: ["--navigation-scroll-fixture"] + (opaque ? ["--opaque-navigation"] : []))
+            let search = app.buttons.matching(NSPredicate(format: "label == %@", "Search")).firstMatch
+            XCTAssertTrue(search.wait(for: \.isHittable, toEqual: true, timeout: 10), app.debugDescription)
+            search.tap()
+            let field = app.textFields["Search your libraries"]
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertFalse(app.keyboards.firstMatch.exists)
+            search.tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), app.debugDescription)
+            field.typeText("navigation")
+            field.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1))
+                .withOffset(CGVector(dx: 0, dy: 40)).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+            search.tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            XCTAssertEqual(field.value as? String, "navigation")
+            // The system keyboard covers the compact native tab bar.
+            field.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1))
+                .withOffset(CGVector(dx: 0, dy: 40)).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+            app.buttons.matching(NSPredicate(format: "label == %@", "Downloads")).firstMatch.tap()
+            XCTAssertTrue(app.buttons["Download Settings"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+            search.tap()
+            XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertFalse(app.keyboards.firstMatch.exists)
+            XCTAssertEqual(field.value as? String, "navigation")
+            app.terminate()
+        }
+    }
+
     func testRetappingNavigationScrollsThePageToTopWithoutResettingOtherTabs() throws {
         for opaque in [false, true] {
             launchNavigation(arguments: ["--navigation-scroll-fixture"] + (opaque ? ["--opaque-navigation"] : []))
@@ -65,6 +98,9 @@ final class SettingsInteractionTests: XCTestCase {
             XCTAssertEqual(searchFirst.frame.minY, searchY, accuracy: 2)
             XCTAssertEqual(field.value as? String, "navigation")
 
+            field.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1))
+                .withOffset(CGVector(dx: 0, dy: 40)).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
             movies.tap()
             let restored = app.staticTexts[retainedLabel].firstMatch
             XCTAssertTrue(restored.wait(for: \.isHittable, toEqual: true, timeout: 5))
@@ -635,7 +671,9 @@ final class SettingsInteractionTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(target.frame.minY, page.frame.maxY)
             XCTAssertLessThanOrEqual(target.frame.maxY, app.frame.maxY)
             if id == "cross-server-watch-sync" {
-                let description = app.staticTexts["Keep watched status and playback progress in sync."]
+                let description = app.staticTexts.matching(NSPredicate(format: "label == %@",
+                    "Sync watched status and playback progress across all your servers. Mark a movie watched in Plozz, and it’s marked watched on every server that has it."
+                )).firstMatch
                 XCTAssertTrue(description.exists)
                 XCTAssertGreaterThanOrEqual(description.frame.minY, target.frame.maxY)
                 capture("cross-server-watch-sync")
@@ -813,13 +851,16 @@ final class SettingsInteractionTests: XCTestCase {
                 innerBack.tap()
                 XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5))
             } else {
-                let bar = app.navigationBars[title]
-                let heading = bar.staticTexts[title]
-                let avatar = bar.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Settings for ")).firstMatch
-                XCTAssertTrue(heading.exists && avatar.isHittable, app.debugDescription)
-                XCTAssertEqual(heading.frame.midY, back.frame.midY, accuracy: 6)
-                XCTAssertEqual(avatar.frame.midY, back.frame.midY, accuracy: 6)
-                XCTAssertFalse(app.buttons["search-settings-avatar"].exists)
+                let heading = app.staticTexts[title].firstMatch
+                let field = app.textFields["Search your libraries"]
+                XCTAssertTrue(heading.isHittable && field.isHittable, app.debugDescription)
+                XCTAssertGreaterThan(heading.frame.midY, back.frame.midY)
+                XCTAssertLessThan(heading.frame.maxY, field.frame.minY)
+                XCTAssertFalse(app.keyboards.firstMatch.exists)
+                field.tap()
+                field.typeText("Orbit")
+                XCTAssertTrue(app.buttons["search-result-account:navigation-library:orbit"].waitForExistence(timeout: 8),
+                              "A query typed inside More must reach the provider and display its matching movie.")
             }
             back.tap()
             XCTAssertTrue(app.navigationBars["More"].waitForExistence(timeout: 5), app.debugDescription)
@@ -838,6 +879,27 @@ final class SettingsInteractionTests: XCTestCase {
             XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5))
             back.tap()
             XCTAssertTrue(app.navigationBars["More"].waitForExistence(timeout: 5))
+        }
+    }
+
+    func testLiveTVCatalogLoadsFromMore() throws {
+        launchNavigation(arguments: ["--content-in-more", "--live-tv-in-more"])
+        try XCTSkipIf(app.windows.firstMatch.frame.width >= 600, "Regular-width iPad has direct tabs.")
+        let more = app.tabBars.buttons["More"]
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+        more.tap()
+        let row = app.tables.cells.containing(.staticText, identifier: "Live TV").firstMatch
+        let back = app.buttons["more-navigation-back"]
+        let setup = app.buttons["live-tv-setup-playlist"]
+        for _ in 0..<2 {
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+            row.tap()
+            XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+            XCTAssertTrue(setup.wait(for: \.isHittable, toEqual: true, timeout: 10),
+                          "The visible Live TV page must finish loading and show setup with no configured sources.")
+            back.tap()
+            XCTAssertTrue(app.navigationBars["More"].waitForExistence(timeout: 5), app.debugDescription)
+            XCTAssertFalse(setup.isHittable)
         }
     }
 
@@ -964,6 +1026,42 @@ final class SettingsInteractionTests: XCTestCase {
         capture("five-explicit-pages")
     }
 
+    func testSearchLosesMoreBackButtonWhenSixTabsBecomeFive() throws {
+        launchNavigation(arguments: ["--libraries-in-more"])
+        try XCTSkipIf(app.windows.firstMatch.frame.width >= 600, "Requires compact More navigation.")
+        let more = app.tabBars.buttons["More"]
+        XCTAssertTrue(more.waitForExistence(timeout: 5), app.debugDescription)
+        more.tap()
+        app.tables.cells.containing(.staticText, identifier: "Search").firstMatch.tap()
+        let back = app.buttons["more-navigation-back"]
+        XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        app.tabBars.buttons["Downloads"].tap()
+        app.buttons["downloads-settings-avatar"].tap()
+        let screens = categoryButton("Screens & Navigation")
+        reveal(screens, settingsMenu: true)
+        screens.tap()
+        let navigation = button("App navigation")
+        reveal(navigation)
+        navigation.tap()
+        let liveTV = app.tables.cells.containing(.staticText, identifier: "Live TV").firstMatch
+        reveal(liveTV, fullyVisible: true)
+        liveTV.press(forDuration: 1)
+        app.buttons["Hide"].firstMatch.tap()
+        for title in ["App navigation", "Screens & Navigation"] {
+            app.navigationBars[title].buttons["BackButton"].tap()
+        }
+        app.buttons["Close"].tap()
+
+        let search = app.tabBars.buttons["Search"]
+        XCTAssertTrue(search.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+        XCTAssertFalse(more.exists)
+        if !search.isSelected { search.tap() }
+        XCTAssertTrue(app.textFields["Search your libraries"].waitForExistence(timeout: 5))
+        XCTAssertTrue(back.waitForNonExistence(timeout: 3), "Direct Search has no More list to return to.")
+        XCTAssertFalse(app.navigationBars.buttons["BackButton"].exists, "Search is the root of its own stack.")
+    }
+
     func testLibraryFromMoreKeepsItsTitleAndProfileBesideBack() throws {
         launchNavigation(arguments: ["--libraries-in-more"])
         try XCTSkipIf(app.windows.firstMatch.frame.width >= 600, "Regular-width iPad has direct tabs.")
@@ -1055,7 +1153,7 @@ final class SettingsInteractionTests: XCTestCase {
             let clear = app.buttons["Clear search"]
             XCTAssertTrue(clear.isHittable)
             clear.tap()
-            XCTAssertEqual(field.value as? String, "Movies, shows, and episodes")
+            XCTAssertEqual(field.value as? String, "Movies, shows, people, and studios")
             XCTAssertFalse(clear.exists)
         }
     }
@@ -1065,9 +1163,17 @@ final class SettingsInteractionTests: XCTestCase {
         let cards = app.buttons["appearance-cards"]
         XCTAssertTrue(cards.waitForExistence(timeout: 5), app.debugDescription)
         cards.tap()
-        capture("after-tapping-cards")
         XCTAssertTrue(app.navigationBars["Cards"].waitForExistence(timeout: 3), app.debugDescription)
         XCTAssertTrue(app.buttons["card-label-picker"].exists)
+        let picker = app.buttons["watch-indicator-picker"]
+        let color = app.staticTexts.matching(NSPredicate(format: "label == %@", "Color")).firstMatch
+        let preview = app.descendants(matching: .any)["watch-indicator-preview"].firstMatch
+        let heading = app.staticTexts["WATCH INDICATORS"]
+        XCTAssertEqual(preview.frame.minY - heading.frame.maxY, 8 + 16, accuracy: 1,
+                       "The preview starts a full row inset below the section's 8-point header gap.")
+        XCTAssertEqual(color.frame.minY - picker.frame.maxY, 2 * 16, accuracy: 2,
+                       "The two illustrated rows each contribute one full inset at their shared divider.")
+        capture("after-tapping-cards")
         XCTAssertFalse(app.buttons["Micro"].exists)
         XCTAssertFalse(app.buttons["Huge"].exists)
     }
@@ -1141,15 +1247,23 @@ final class SettingsInteractionTests: XCTestCase {
         let style = app.buttons["episode-count-style"]
         reveal(style, fullyVisible: true)
         XCTAssertEqual(style.label, "Episode count style")
-        let indicator = app.buttons["watch-indicator-picker"]
-        let originalValue = indicator.value as? String
+        func selectedIndicator() throws -> String {
+            let picker = app.buttons["watch-indicator-picker"]
+            if picker.exists { return try XCTUnwrap(picker.value as? String) }
+            let selected = app.buttons.matching(NSPredicate(
+                format: "identifier BEGINSWITH 'watch-indicator-preview-' AND selected == true"
+            ))
+            XCTAssertEqual(selected.count, 1)
+            return selected.element.label
+        }
+        let originalValue = try selectedIndicator()
         for choice in ["Attached", "Floating"] {
             style.tap()
             let option = app.buttons["episode-count-style-\(choice.lowercased())"]
             XCTAssertTrue(option.waitForExistence(timeout: 3), app.debugDescription)
             option.tap()
             XCTAssertEqual(style.value as? String, choice, "The native picker must expose its selected value.")
-            XCTAssertEqual(indicator.value as? String, originalValue)
+            XCTAssertEqual(try selectedIndicator(), originalValue)
         }
         let toggle = app.switches["unwatched-episode-count-toggle"]
         tapNativeSwitch(toggle)
@@ -1183,7 +1297,7 @@ final class SettingsInteractionTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Cards"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["appearance-cards"].waitForNonExistence(timeout: 5))
         let white = app.buttons["watch-indicator-color-white"]
-        reveal(white, fullyVisible: true)
+        revealColorRail()
         XCTAssertTrue(white.isSelected)
         let colors = ["white", "blue", "green", "yellow", "orange", "red", "pink", "purple"]
         let buttons = colors.map { app.buttons["watch-indicator-color-\($0)"] }
@@ -1216,14 +1330,32 @@ final class SettingsInteractionTests: XCTestCase {
         app.buttons["appearance-cards"].tap()
         XCTAssertTrue(app.navigationBars["Cards"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["appearance-cards"].waitForNonExistence(timeout: 5))
-        reveal(purple, fullyVisible: true)
-        XCTAssertTrue(purple.isSelected, "Returning must restore the selection and reveal it on the rail.")
+        revealColorRail()
+        XCTAssertTrue(purple.isSelected)
+        XCTAssertTrue(purple.isHittable, "Returning must reveal the selected color on the rail.")
+    }
+
+    private func revealColorRail() {
+        let page = app.collectionViews.firstMatch
+        let rail = app.scrollViews.containing(.button, identifier: "watch-indicator-color-white").firstMatch
+        for _ in 0..<4 {
+            if rail.exists, page.frame.contains(rail.frame), rail.frame.minY > app.navigationBars.firstMatch.frame.maxY {
+                return
+            }
+            // A short drag on the page gutter doesn't pan the nested horizontal rail
+            // or fling the entire row past the top of a compact screen.
+            page.coordinate(withNormalizedOffset: .init(dx: 0.04, dy: 0.76))
+                .press(forDuration: 0.1, thenDragTo: page.coordinate(withNormalizedOffset: .init(dx: 0.04, dy: 0.5)),
+                       withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTFail("The color rail didn't scroll fully into view.")
     }
 
     func testDisplaySizeIsLastInCardsAndRemainsAnIndependentMenu() {
         launch()
         XCTAssertFalse(app.buttons["appearance-display-size"].exists)
         app.buttons["appearance-cards"].tap()
+        XCTAssertTrue(app.buttons["appearance-cards"].waitForNonExistence(timeout: 5))
         let size = app.buttons["appearance-display-size"]
         reveal(size, fullyVisible: true)
         let style = app.staticTexts["STYLE"].firstMatch
@@ -1267,6 +1399,29 @@ final class SettingsInteractionTests: XCTestCase {
             }
             XCTAssertGreaterThan(contrasts.max() ?? 0, 5, "Missing divider between \(upper.label) and \(lower.label)")
         }
+    }
+
+    func testTrackerOnlySwitchPreservesTheHiddenCrossServerPreference() {
+        openSettingsPage("Trackers")
+        let trackerOnly = app.switches["tracker-only-watch-history"].firstMatch
+        let crossServer = app.switches["cross-server-watch-sync"].firstMatch
+        XCTAssertTrue(trackerOnly.waitForExistence(timeout: 5))
+        XCTAssertTrue(trackerOnly.label.contains("Experimental"), trackerOnly.label)
+        XCTAssertTrue(crossServer.exists)
+        let card = app.cells.containing(.switch, identifier: "tracker-only-watch-history").firstMatch
+        let title = trackerOnly.staticTexts["Use only trackers for watch history"]
+        let helper = card.staticTexts.matching(NSPredicate(format: "label == %@",
+            "Trackers like Simkl and Trakt provide your watch history. Plozz won’t read history from or send playback progress to media servers like Plex, Jellyfin, Emby, or Silo."
+        )).firstMatch
+        XCTAssertGreaterThanOrEqual((title.frame.minY - card.frame.minY).rounded(), 12)
+        XCTAssertGreaterThanOrEqual((helper.frame.minY - trackerOnly.frame.maxY).rounded(), 8)
+        capture("tracker-only-experimental")
+        let previous = crossServer.value as? String
+        tapNativeSwitch(trackerOnly)
+        XCTAssertTrue(crossServer.waitForNonExistence(timeout: 5))
+        tapNativeSwitch(trackerOnly)
+        XCTAssertTrue(crossServer.waitForExistence(timeout: 5))
+        XCTAssertEqual(crossServer.value as? String, previous)
     }
 
     func testTrackersOpenNamedAccountPagesAndReturnToOneList() {
@@ -1315,8 +1470,8 @@ final class SettingsInteractionTests: XCTestCase {
 
     func testRootOrganizationMatchesAcrossAdaptiveLayouts() {
         let titles = [
-            "Playback", "Subtitles", "Live TV", "Libraries", "Appearance",
-            "Screens & Navigation", "Trackers", "Language"
+            "Playback", "Subtitles", "Trailers & music", "Live TV", "Sources", "Downloads", "Appearance",
+            "Screens & Navigation", "Trackers", "Seerr", "Language"
         ]
         for arguments in [[], ["--compact-settings"], ["--large-text"]] {
             launch(settingsRoot: true, arguments: arguments)
@@ -1326,18 +1481,27 @@ final class SettingsInteractionTests: XCTestCase {
                 reveal(row, settingsMenu: true)
                 XCTAssertTrue(row.isHittable, title)
             }
-            XCTAssertTrue(categoryButton("Language").staticTexts["Language"].exists,
+            let language = categoryButton("Language")
+            // The floating search field can cover the center of a partially hittable row.
+            let search = app.searchFields.firstMatch
+            if search.exists, search.frame.intersects(language.frame) {
+                let page = app.scrollViews.firstMatch
+                page.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.65))
+                    .press(forDuration: 0.1, thenDragTo: page.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.45)),
+                           withVelocity: .slow, thenHoldForDuration: 0.2)
+            }
+            XCTAssertTrue(language.staticTexts["Language"].exists,
                           "The native menu must include the setting's label, not only its current language.")
             capture("settings-language-\(arguments.joined())")
             XCTAssertFalse(button("Customize Home").exists)
             XCTAssertFalse(button("Detail Page").exists)
             XCTAssertFalse(button("Circadian Mode").exists)
             XCTAssertFalse(button("Spoiler Protection").exists)
-            categoryButton("Language").tap()
+            language.staticTexts["Language"].tap()
             XCTAssertTrue(app.buttons["English"].waitForExistence(timeout: 3), app.debugDescription)
             app.buttons["English"].tap()
             XCTAssertTrue(categoryButton("Language").isHittable)
-            for title in ["Sources", "Profiles", "Parental PIN", "Seerr", "iCloud Sync", "Metadata Providers", "Downloads"] {
+            for title in ["Profiles", "Parental PIN", "iCloud Sync", "Metadata Providers"] {
                 let row = button(title)
                 reveal(row, settingsMenu: true)
                 XCTAssertTrue(row.isHittable)
@@ -1415,22 +1579,68 @@ final class SettingsInteractionTests: XCTestCase {
         XCTAssertEqual(ratings.value as? String, value)
     }
 
+    func testAppNavigationCanHideAndRestoreMusicAlongsideVideoLibraries() {
+        openSettingsPage("App navigation", verifyTitleLayout: false, arguments: ["--music-navigation-fixture"])
+        let music = app.staticTexts["Music"].firstMatch
+        for action in ["Hide", "Show"] {
+            reveal(music, fullyVisible: true)
+            XCTAssertTrue(music.isHittable)
+            music.press(forDuration: 1)
+            let choice = app.buttons[action].firstMatch
+            XCTAssertTrue(choice.waitForExistence(timeout: 3))
+            choice.tap()
+            app.navigationBars["App navigation"].buttons["BackButton"].tap()
+            button("App navigation").tap()
+        }
+        reveal(music, fullyVisible: true)
+        music.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Hide"].firstMatch.waitForExistence(timeout: 3))
+    }
+
     func testAppNavigationEntryAndTitleStayConsistent() {
-        openSettingsPage("Screens & Navigation")
+        openSettingsPage("Screens & Navigation", arguments: ["--libraries-in-more", "--all-libraries-fixture"])
         let navigation = button("App navigation")
         reveal(navigation, fullyVisible: true)
         XCTAssertGreaterThanOrEqual(navigation.frame.height, 44)
-        XCTAssertLessThan(navigation.frame.maxY, button("Customize Home").frame.minY)
+        XCTAssertLessThanOrEqual(navigation.frame.maxY, app.buttons["screens-all-screens"].frame.minY)
         XCTAssertFalse(button("Navigation").exists)
         capture("app-navigation-entry")
         navigation.tap()
         XCTAssertTrue(app.navigationBars["App navigation"].waitForExistence(timeout: 3))
         assertInlineTitle("App navigation")
+        let rows = app.tables.firstMatch
+        let hidden = rows.staticTexts["HIDDEN"]
+        let search = rows.cells.containing(.staticText, identifier: "Search").firstMatch
+        XCTAssertFalse(rows.staticTexts["Discover"].exists)
+        XCTAssertGreaterThan(hidden.frame.minY, search.frame.maxY)
         capture("app-navigation-page")
         let reset = app.buttons["Reset Navigation"]
-        XCTAssertTrue(reset.isHittable)
-        XCTAssertTrue(app.windows.firstMatch.frame.contains(reset.frame))
-        app.navigationBars["App navigation"].buttons["BackButton"].tap()
+        reveal(reset, fullyVisible: true)
+        capture("app-navigation-reset")
+        let card = app.collectionViews.cells.containing(.button, identifier: "Reset Navigation").firstMatch
+        XCTAssertGreaterThanOrEqual(reset.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(card.frame.maxY - reset.frame.maxY, 12)
+        let discover = app.switches["Show Discover in Search"]
+        XCTAssertFalse(discover.exists)
+        let back = app.navigationBars["App navigation"].buttons["BackButton"]
+        back.tap()
+        let searchSettings = app.buttons["screens-search"]
+        reveal(searchSettings, fullyVisible: true)
+        searchSettings.tap()
+        XCTAssertTrue(discover.waitForExistence(timeout: 3))
+        let previous = discover.value as? String
+        tapNativeSwitch(discover)
+        let choice = discover.value as? String
+        XCTAssertNotEqual(choice, previous)
+        app.navigationBars["Search"].buttons["BackButton"].tap()
+        navigation.tap()
+        reveal(reset, fullyVisible: true)
+        reset.tap()
+        back.tap()
+        searchSettings.tap()
+        XCTAssertTrue(discover.waitForExistence(timeout: 3))
+        XCTAssertEqual(discover.value as? String, choice)
+        app.navigationBars["Search"].buttons["BackButton"].tap()
         XCTAssertTrue(app.navigationBars["Screens & Navigation"].waitForExistence(timeout: 3))
         XCTAssertTrue(navigation.isHittable)
     }
@@ -1770,6 +1980,80 @@ final class SettingsInteractionTests: XCTestCase {
         XCTAssertEqual(app.staticTexts["fixture-erasure-count"].label, "Erasures: 0")
     }
 
+    func testCustomMetadataProvidersCanDisableAndReenableFromTheRow() {
+        openSettingsPage("Metadata Providers", verifyTitleLayout: false,
+                         arguments: ["--all-metadata-providers-enabled"])
+        let provider = app.staticTexts["TMDB"].firstMatch
+        let neighbor = app.staticTexts["TheTVDB"].firstMatch
+        XCTAssertTrue(provider.waitForExistence(timeout: 5))
+        XCTAssertLessThan(abs(provider.frame.midY - neighbor.frame.midY), 60)
+        provider.press(forDuration: 1)
+        let disable = app.buttons["Disable"]
+        XCTAssertTrue(disable.waitForExistence(timeout: 3))
+        disable.tap()
+
+        let divider = app.staticTexts.matching(NSPredicate(format: "label ==[c] 'Disabled'")).firstMatch
+        for _ in 0..<4 where !provider.isHittable || provider.frame.maxY > app.frame.height * 0.85 {
+            scrollPageDown()
+        }
+        XCTAssertTrue(divider.isHittable)
+        XCTAssertTrue(provider.isHittable)
+        XCTAssertGreaterThan(provider.frame.midY, divider.frame.midY)
+        provider.press(forDuration: 1)
+        let enable = app.buttons["Enable"]
+        XCTAssertTrue(enable.waitForExistence(timeout: 3))
+        enable.tap()
+        let empty = app.staticTexts["Drag a provider here to turn it off"]
+        for _ in 0..<4 where !empty.isHittable || empty.frame.maxY > app.frame.height * 0.85 {
+            scrollPageDown()
+        }
+        XCTAssertTrue(empty.isHittable)
+        XCTAssertLessThan(provider.frame.midY, divider.frame.midY)
+    }
+
+    func testMetadataProviderCanBeDraggedIntoAndOutOfTheEmptyDropTarget() {
+        openSettingsPage("Metadata Providers", verifyTitleLayout: false,
+                         arguments: ["--all-metadata-providers-enabled"])
+        let provider = app.staticTexts["MusicBrainz"].firstMatch
+        let divider = app.staticTexts.matching(NSPredicate(format: "label ==[c] 'Disabled'")).firstMatch
+        let empty = app.staticTexts["Drag a provider here to turn it off"]
+        for _ in 0..<4 where !empty.isHittable || empty.frame.maxY > app.frame.height * 0.85 {
+            scrollPageDown()
+        }
+        XCTAssertTrue(empty.isHittable)
+        capture("metadata-provider-disabled-drop-target")
+
+        let section = app.collectionViews.cells.containing(.table, identifier: nil).firstMatch
+        let footer = section.staticTexts["Drag to reorder, or touch and hold a provider for options."]
+        let target = empty.frame
+        let sideInset = target.minX - section.frame.minX
+        XCTAssertEqual(section.frame.maxX - target.maxX, sideInset, accuracy: 1)
+        // The section cell includes its footer, separated from the card by an 8-point gap.
+        XCTAssertEqual(footer.frame.minY - 8 - target.maxY, sideInset, accuracy: 1)
+
+        let reorder = NSPredicate(format: "label BEGINSWITH 'Reorder'")
+        let destinationCell = app.tables.cells.containing(.staticText, identifier: empty.label).firstMatch
+        XCTAssertTrue(destinationCell.exists)
+        XCTAssertFalse(destinationCell.buttons.matching(reorder).firstMatch.exists,
+                       "The empty destination must not have a reorder handle.")
+        func dragProvider(to target: XCUIElement) {
+            let grip = app.tables.cells.containing(.staticText, identifier: "MusicBrainz")
+                .buttons.matching(reorder).firstMatch
+            XCTAssertTrue(grip.isHittable)
+            let center = CGVector(dx: 0.5, dy: 0.5)
+            grip.coordinate(withNormalizedOffset: center).press(
+                forDuration: 1, thenDragTo: target.coordinate(withNormalizedOffset: center),
+                withVelocity: .slow, thenHoldForDuration: 0.5
+            )
+        }
+        dragProvider(to: empty)
+        XCTAssertTrue(empty.waitForNonExistence(timeout: 3))
+        XCTAssertGreaterThan(provider.frame.midY, divider.frame.midY)
+        dragProvider(to: app.staticTexts["Deezer"].firstMatch)
+        XCTAssertTrue(empty.waitForExistence(timeout: 3))
+        XCTAssertLessThan(provider.frame.midY, divider.frame.midY)
+    }
+
     func testMetadataArtworkLinkReturnsWithoutStackingDuplicatePages() {
         openSettingsPage("Metadata Providers", verifyTitleLayout: false)
         let hadBackButton = app.navigationBars.buttons["BackButton"].exists
@@ -1811,11 +2095,99 @@ final class SettingsInteractionTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Appearance"].waitForExistence(timeout: 5))
     }
 
+    func testLogoChoicesChangeTheInstalledIconAndSurviveRelaunch() throws {
+        launch()
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        func showPicker() {
+            let page = app.collectionViews.firstMatch
+            let first = app.buttons["plozz-logo-Default"]
+            for _ in 0..<8 {
+                if first.exists, page.frame.contains(first.frame), first.isHittable { return }
+                page.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.75))
+                    .press(forDuration: 0.1, thenDragTo: page.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.45)),
+                           withVelocity: .slow, thenHoldForDuration: 0.2)
+            }
+            XCTFail("Could not scroll the logo choices into view.")
+        }
+        showPicker()
+        let first = app.buttons["plozz-logo-Default"]
+        XCTAssertEqual(app.buttons["plozz-logo-Mascot"].label, "Plozzy")
+        XCTAssertGreaterThan(first.frame.minY, app.buttons["appearance-circadian"].frame.maxY)
+        let icon = first.images.firstMatch.frame
+        XCTAssertGreaterThan(icon.width, 0)
+        XCTAssertEqual(icon.minY - first.frame.minY, icon.minX - first.frame.minX, accuracy: 1)
+        XCTAssertEqual(icon.midX, first.frame.midX, accuracy: 1)
+        XCTAssertFalse(app.buttons["plozz-logo-Legible"].exists)
+        XCTAssertFalse(app.buttons["plozz-logo-Filled"].exists)
+        for name in ["Mascot", "Classic"] {
+            let frame = app.buttons["plozz-logo-\(name)"].frame
+            XCTAssertEqual(frame.minY, first.frame.minY, accuracy: 1)
+            XCTAssertGreaterThan(frame.minX, first.frame.minX)
+        }
+        let strip = app.scrollViews.containing(.button, identifier: "plozz-logo-Default").firstMatch
+        for name in ["Mascot", "Classic", "Default"] {
+            let option = app.buttons["plozz-logo-\(name)"]
+            if option.frame.maxX > strip.frame.maxX { strip.swipeLeft() }
+            if option.frame.minX < strip.frame.minX { strip.swipeRight() }
+            option.tap()
+            let confirmation = springboard.alerts.buttons["OK"].firstMatch
+            if confirmation.waitForExistence(timeout: 3) {
+                confirmation.tap()
+            } else if !option.isEnabled {
+                // Duo can composite the native confirmation over the app without
+                // exposing it in either the app's or SpringBoard's accessibility tree.
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                let image = try XCTUnwrap(app.screenshot().image.cgImage)
+                try VNImageRequestHandler(cgImage: image).perform([request])
+                let words = request.results ?? []
+                if words.contains(where: { $0.topCandidates(1).first?.string.localizedCaseInsensitiveContains("changed the icon") == true }),
+                   let ok = words.first(where: { $0.topCandidates(1).first?.string == "OK" }) {
+                    app.coordinate(withNormalizedOffset: .init(dx: ok.boundingBox.midX, dy: 1 - ok.boundingBox.midY)).tap()
+                }
+            }
+            XCTAssertTrue(option.wait(for: \.isSelected, toEqual: true, timeout: 10), app.debugDescription)
+            capture("logo-picker-\(name)")
+            if name == "Mascot" {
+                app.terminate()
+                launch()
+                showPicker()
+                XCTAssertTrue(option.isSelected, "The picker should read back the installed alternate on launch.")
+            }
+        }
+    }
+
+    func testAppearanceStripsScrollAtAccessibilityTextSizes() {
+        launch(arguments: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        for (firstID, lastID) in [("theme-option-oled", "theme-option-system"),
+                                  ("plozz-logo-Default", "plozz-logo-Classic")] {
+            let first = app.buttons[firstID]
+            reveal(first)
+            let last = app.buttons[lastID]
+            let strip = app.scrollViews.containing(.button, identifier: firstID).firstMatch
+            let initialX = first.frame.minX
+            XCTAssertEqual(first.frame.minY, last.frame.minY, accuracy: 1)
+            if last.frame.maxX > strip.frame.maxX {
+                for _ in 0..<4 where !strip.frame.contains(last.frame) { strip.swipeLeft() }
+                XCTAssertLessThan(first.frame.minX, initialX)
+            }
+            XCTAssertTrue(last.isHittable)
+        }
+    }
+
     func testThemeCardsMenusAndMusicLinkKeepSeparateActions() {
         launch()
         XCTAssertTrue(app.navigationBars["Appearance"].waitForExistence(timeout: 5))
         let light = app.buttons["theme-option-light"]
         XCTAssertTrue(light.waitForExistence(timeout: 3), app.debugDescription)
+        let system = app.buttons["theme-option-system"]
+        for name in ["oled", "dark", "light"] {
+            let frame = app.buttons["theme-option-\(name)"].frame
+            XCTAssertEqual(frame.minY, system.frame.minY, accuracy: 1)
+            XCTAssertEqual(frame.width, system.frame.width, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(frame.width, 75)
+        }
+        capture("appearance-theme-strip")
         light.tap()
         XCTAssertTrue(light.isSelected)
         let gradient = app.switches["Gradient Backgrounds"]
@@ -1837,7 +2209,7 @@ final class SettingsInteractionTests: XCTestCase {
         reveal(music)
         music.tap()
         XCTAssertTrue(app.navigationBars["Music player"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["music-appearance-matchTheme"].exists)
+        XCTAssertTrue(app.buttons["Match App Theme"].waitForExistence(timeout: 3))
     }
 
     func testLabelEditsEnterCustomAndPresetsReplaceAllViews() {
@@ -2085,8 +2457,9 @@ final class SettingsInteractionTests: XCTestCase {
         customization.tap()
         let home = app.buttons["card-label-view-home"]
         XCTAssertTrue(home.waitForExistence(timeout: 3))
-        let titleFrame = app.staticTexts["card-label-view-home-title"].frame
-        home.tap()
+        let title = app.staticTexts["card-label-view-home-title"]
+        let titleFrame = title.frame
+        title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.buttons["Mixed"].waitForExistence(timeout: 3), app.debugDescription)
         XCTAssertTrue(app.buttons["Mixed"].isSelected)
         XCTAssertTrue(app.buttons["On"].exists)
@@ -2165,7 +2538,7 @@ final class SettingsInteractionTests: XCTestCase {
 
     func testSettingsSectionsOpenTheirOwnDestinations() {
         for title in [
-            "Playback", "Subtitles", "Live TV", "Libraries", "Appearance", "Screens & Navigation",
+            "Playback", "Subtitles", "Trailers & music", "Live TV", "Libraries", "Appearance", "Screens & Navigation",
             "Trackers", "Customize Home", "App navigation", "Detail Page", "Theme", "Spoiler Protection", "Circadian Mode",
             "Profiles", "Sources", "Downloads", "Seerr", "Metadata Providers", "Help & Diagnostics", "Attributions"
         ] {
@@ -2184,21 +2557,21 @@ final class SettingsInteractionTests: XCTestCase {
 
     func testPlaybackIntervalMenusChangeOnlyTheirOwnSelection() {
         openSettingsPage("Playback")
-        let backward = button("Skip backward")
-        let forward = button("Skip forward")
+        let backward = button("Jump back")
+        let forward = button("Jump forward")
         let rewind = button("Rewind on resume")
         reveal(rewind, fullyVisible: true)
         let rewindBefore = rewind.label
         reveal(backward, fullyVisible: true)
         let forwardBefore = forward.label
-        backward.tap()
+        backward.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).tap()
         let five = seconds(5)
         XCTAssertTrue(app.buttons[five].waitForExistence(timeout: 3))
         app.buttons[five].tap()
         XCTAssertTrue(backward.staticTexts[five].exists)
         XCTAssertEqual(forward.label, forwardBefore)
         reveal(forward, fullyVisible: true)
-        forward.tap()
+        forward.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
         let sixty = seconds(60)
         app.buttons[sixty].tap()
         XCTAssertTrue(forward.staticTexts[sixty].exists)
@@ -2214,21 +2587,44 @@ final class SettingsInteractionTests: XCTestCase {
         XCTAssertTrue(forward.staticTexts[sixty].exists)
     }
 
-    func testPlaybackGroupsPlayerSeekingAndAudioControlsByTopic() {
+    func testPlaybackGroupsPlayerSeekingAndAudioControlsByTopic() throws {
+        app.launchEnvironment["PLOZZ_TEST_CONTROLS_DELAY"] = "0.25"
         launchPlayback("--custom-zoom-fixture")
         XCTAssertTrue(app.switches["Autoplay next episode"].isHittable)
         capturePlaybackScreen("Playback-first-screen")
         let seek = app.switches["Seek without pausing"].firstMatch
         reveal(seek, fullyVisible: true)
         let seeking = app.cells.containing(.switch, identifier: "Seek without pausing").firstMatch
-        XCTAssertTrue(seeking.staticTexts["Skip backward"].exists)
-        XCTAssertTrue(seeking.staticTexts["Skip forward"].exists)
+        XCTAssertTrue(seeking.staticTexts["Jump back"].exists)
+        XCTAssertTrue(seeking.staticTexts["Jump forward"].exists)
 
         let tabs = app.buttons["playback-player-tabs"]
         reveal(tabs, fullyVisible: true)
         let player = app.cells.containing(.button, identifier: "default-video-zoom").firstMatch
         XCTAssertTrue(player.sliders["custom-video-zoom"].waitForExistence(timeout: 5))
         XCTAssertTrue(player.staticTexts["Auto-hide controls"].exists)
+        let delay = player.sliders["auto-hide-delay"]
+        XCTAssertTrue(delay.exists)
+        XCTAssertEqual(delay.label, "Auto-hide delay")
+        XCTAssertTrue(player.staticTexts["Applies when you resume playback. Controls you open stay visible for 4 seconds."].exists)
+        let initialHeight = player.frame.height
+        XCTAssertEqual(delay.value as? String, "0.25 seconds")
+        capturePlaybackScreen("Playback-short-delay")
+        let thumb = delay.coordinate(withNormalizedOffset: .init(dx: 0.08, dy: 0.5))
+        thumb.press(forDuration: 0.1, thenDragTo: delay.coordinate(withNormalizedOffset: .init(dx: 0.46, dy: 0.5)),
+                    withVelocity: .slow, thenHoldForDuration: 0.2)
+        let value = try XCTUnwrap(delay.value as? String)
+        let seconds = try XCTUnwrap(Double(value.prefix { $0 != " " }))
+        XCTAssertEqual(seconds, 4.5, accuracy: 0.35)
+        XCTAssertEqual(seconds * 20, (seconds * 20).rounded(), accuracy: 0.000001)
+        capturePlaybackScreen("Playback-fractional-delay")
+        delay.adjust(toNormalizedSliderPosition: 1)
+        XCTAssertEqual(delay.value as? String, "10 seconds")
+        XCTAssertTrue(player.staticTexts["Applies when you resume playback. Controls you open stay visible for 10 seconds."].exists)
+        XCTAssertEqual(player.frame.height, initialHeight, accuracy: 1)
+        XCTAssertTrue(player.staticTexts.matching(NSPredicate(
+            format: "label CONTAINS %@ AND label CONTAINS %@", "device’s Settings app", "Start PiP Automatically"
+        )).firstMatch.exists)
         XCTAssertTrue(player.switches["playback-volume-brightness-gestures"].exists)
         XCTAssertEqual(player.buttons["playback-orientation"].exists, UIDevice.current.userInterfaceIdiom == .phone)
 
@@ -2241,13 +2637,17 @@ final class SettingsInteractionTests: XCTestCase {
             XCTAssertTrue(app.switches[title].isHittable, title)
         }
         capturePlaybackScreen("Playback-player-tabs")
-        child.buttons.firstMatch.tap()
+        let back = app.buttons["BackButton"]
+        (back.exists ? back : child.buttons.firstMatch).tap()
         XCTAssertTrue(tabs.wait(for: \.isHittable, toEqual: true, timeout: 5))
 
-        let background = app.switches["Background Audio"].firstMatch
-        reveal(background, fullyVisible: true)
+        reveal(app.switches["lossless-surround-toggle"].firstMatch, fullyVisible: true)
         let audio = app.cells.containing(.switch, identifier: "Background Audio").firstMatch
-        XCTAssertTrue(audio.switches["Remember audio language per series"].exists)
+        let language = audio.staticTexts["Preferred audio language"]
+        XCTAssertTrue(language.exists)
+        XCTAssertGreaterThanOrEqual(language.frame.minY - audio.frame.minY, 11)
+        capturePlaybackScreen("Playback-audio-language")
+        XCTAssertTrue(audio.switches["Remember audio per series"].exists)
         XCTAssertTrue(audio.switches["lossless-surround-toggle"].exists)
         XCTAssertTrue(audio.switches["Identify songs"].exists)
         XCTAssertFalse(audio.switches["Remember subtitles per series"].exists)
@@ -2376,7 +2776,7 @@ final class SettingsInteractionTests: XCTestCase {
         XCTAssertFalse(app.buttons["streaming-advanced"].exists)
         capture("playback-quality-unavailable")
         let buffer = app.buttons["playback-read-ahead"]
-        reveal(buffer, towardTop: true, fullyVisible: true)
+        reveal(buffer, fullyVisible: true)
         XCTAssertTrue(buffer.isEnabled)
     }
 
@@ -2418,7 +2818,7 @@ final class SettingsInteractionTests: XCTestCase {
             reveal(row, fullyVisible: true)
             XCTAssertGreaterThanOrEqual(row.frame.height, 44)
             capture("playback-editable-\(title)")
-            row.tap()
+            row.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
             XCTAssertTrue(app.buttons["1080p · 8 Mbps"].waitForExistence(timeout: 3))
             app.buttons["1080p · 8 Mbps"].tap()
             XCTAssertEqual(row.value as? String, "1080p · 8 Mbps")
@@ -2604,6 +3004,20 @@ final class SettingsInteractionTests: XCTestCase {
         tapNativeSwitch(protection)
         XCTAssertFalse(treatment.isEnabled)
         XCTAssertEqual(ratings.value as? String, "1")
+    }
+
+    func testSubtitleLanguagePickerSelectsAPresetAndRestoresDeviceDefault() {
+        openSettingsPage("Subtitles", verifyTitleLayout: false)
+        let language = button("Subtitle language")
+        reveal(language, fullyVisible: true)
+        XCTAssertEqual(language.value as? String, "Device Default")
+        language.tap()
+        app.buttons["Spanish"].tap()
+        XCTAssertEqual(language.value as? String, "Spanish")
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        language.tap()
+        app.buttons["Device Default"].tap()
+        XCTAssertEqual(language.value as? String, "Device Default")
     }
 
     func testSubtitleToggleInsertsOnlyItsOwnNavigationRow() {
@@ -2819,12 +3233,94 @@ final class SettingsInteractionTests: XCTestCase {
         capture("continue-watching-grouped-controls")
     }
 
+    func testTrailersBeforePlaybackOpensMovieLibrariesAndRetainsSelectionOnBack() {
+        openSettingsPage("Trailers & music", arguments: ["--trailer-libraries-fixture"])
+        let playback = app.buttons["cinema-previews"]
+        XCTAssertTrue(playback.waitForExistence(timeout: 5), app.debugDescription)
+        capture("trailers-and-music")
+        playback.tap()
+        let enabled = app.switches["cinema-previews-enabled"]
+        XCTAssertTrue(enabled.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(enabled.value as? String, "0")
+        tapNativeSwitch(enabled)
+        let libraries = app.buttons["cinema-previews-libraries"]
+        reveal(libraries)
+        capture("trailers-automatic")
+        libraries.tap()
+        let editor = app.navigationBars["Plozz trailer libraries"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5), app.debugDescription)
+        let festival = app.staticTexts["Festival Picks"]
+        let movies = app.staticTexts["Movies"]
+        XCTAssertTrue(festival.waitForExistence(timeout: 3), app.debugDescription)
+        XCTAssertFalse(app.staticTexts["Shows"].exists)
+        capture("trailer-libraries")
+        festival.press(forDuration: 1)
+        app.buttons["Move Up"].tap()
+        XCTAssertLessThan(festival.frame.minY, movies.frame.minY)
+        movies.press(forDuration: 1)
+        app.buttons["Disable"].tap()
+        let divider = app.staticTexts.matching(NSPredicate(format: "label ==[c] 'Disabled'")).firstMatch
+        XCTAssertGreaterThan(movies.frame.minY, divider.frame.maxY)
+        editor.buttons.firstMatch.tap()
+        XCTAssertTrue(enabled.waitForExistence(timeout: 5))
+        XCTAssertEqual(enabled.value as? String, "1")
+        app.navigationBars["Trailers before playback"].buttons.firstMatch.tap()
+        XCTAssertTrue(playback.waitForExistence(timeout: 5))
+        playback.tap()
+        libraries.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(movies.frame.minY, divider.frame.maxY)
+        movies.press(forDuration: 1)
+        app.buttons["Enable"].tap()
+        XCTAssertLessThan(movies.frame.maxY, divider.frame.minY)
+    }
+
+    func testTrailerSettingsRetainIndependentChoicesWhenChangingSource() {
+        openSettingsPage("Trailers & music", arguments: ["--trailer-libraries-fixture"])
+        app.buttons["cinema-previews"].tap()
+        let enabled = app.switches["cinema-previews-enabled"]
+        tapNativeSwitch(enabled)
+        let source = app.buttons["cinema-previews-source"]
+        let scope = app.buttons["cinema-previews-before"]
+        let count = app.buttons["cinema-previews-count"]
+        let libraries = app.buttons["cinema-previews-libraries"]
+        let movies = app.switches["Hide watched movies"]
+        let trailers = app.switches["Hide watched trailers"]
+        XCTAssertEqual(source.value as? String, "Automatic")
+        XCTAssertEqual(count.value as? String, "2")
+        XCTAssertEqual(scope.value as? String, "Movies")
+        tapNativeSwitch(movies)
+        XCTAssertEqual(trailers.value as? String, "1")
+        selectCustomization(scope, expecting: "Episodes")
+        selectCustomization(source, expecting: "Server only")
+        XCTAssertFalse(libraries.exists)
+        XCTAssertFalse(scope.exists)
+        selectCustomization(count, expecting: "Pre-roll only")
+        XCTAssertFalse(movies.exists)
+        XCTAssertFalse(trailers.exists)
+        selectCustomization(source, expecting: "Plozz")
+        XCTAssertEqual(count.value as? String, "1")
+        XCTAssertEqual(scope.value as? String, "Movies")
+        XCTAssertEqual(movies.value as? String, "0")
+        tapNativeSwitch(trailers)
+        selectCustomization(scope, expecting: "Both")
+        selectCustomization(count, expecting: "5")
+        tapNativeSwitch(enabled)
+        XCTAssertFalse(source.exists)
+        tapNativeSwitch(enabled)
+        XCTAssertEqual(source.value as? String, "Plozz")
+        XCTAssertEqual(count.value as? String, "5")
+        XCTAssertEqual(scope.value as? String, "Both")
+        XCTAssertEqual(trailers.value as? String, "0")
+        XCTAssertTrue(libraries.exists)
+    }
+
     func testHeroSettingsNavigationKeepsProfileModelsAndEdits() {
         openSettingsPage("Customize Home")
         app.buttons["home-section-hero"].tap()
         for (page, title, setting) in [
             ("ratings", "Ratings", "hero-ratings"),
-            ("trailers", "Trailers", "hero-trailers")
+            ("trailers", "Trailers & music", "hero-trailers")
         ] {
             let link = app.buttons["hero-settings-\(page)"]
             reveal(link)
@@ -2839,7 +3335,9 @@ final class SettingsInteractionTests: XCTestCase {
             app.navigationBars[title].buttons.firstMatch.tap()
             XCTAssertTrue(app.navigationBars["Hero"].waitForExistence(timeout: 3))
             reveal(link)
-            XCTAssertTrue(link.label.contains(after == "1" ? "On" : "Off"), link.label)
+            if page == "ratings" {
+                XCTAssertTrue(link.label.contains(after == "1" ? "On" : "Off"), link.label)
+            }
             link.tap()
             XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 3))
             XCTAssertEqual(toggle.value as? String, after, "Reopening must use the same profile model.")
@@ -2954,6 +3452,67 @@ final class SettingsInteractionTests: XCTestCase {
         XCTAssertTrue(thumbnail.isSelected, app.debugDescription)
     }
 
+    func testCreatingANamedUpcomingRowKeepsItsFiltersSeparateFromTheOriginal() {
+        app.launchArguments = ["--collection-settings-fixture", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        openHomeSections()
+        app.buttons["home-section-add"].tap()
+        XCTAssertFalse(app.buttons["home-add-upcoming-copy"].exists)
+        app.buttons["home-add-collection"].tap()
+        app.buttons["collection-section-source"].tap()
+        let upcoming = app.buttons["home-content-choice-upcoming"]
+        reveal(upcoming)
+        upcoming.tap()
+        app.buttons["home-content-done"].tap()
+        let otherEpisodes = app.switches["upcoming-include-otherEpisodes"]
+        let name = app.textFields["collection-section-name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5), app.debugDescription)
+        reveal(otherEpisodes)
+        tapNativeSwitch(otherEpisodes)
+        XCTAssertEqual(otherEpisodes.value as? String, "0")
+        reveal(name)
+        name.tap()
+        name.typeText("Movie nights")
+        app.buttons["collection-section-save"].tap()
+        XCTAssertTrue(app.navigationBars["Add row"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons["BackButton"].tap()
+        let original = app.buttons["home-section-home-upcoming"]
+        reveal(original)
+        original.tap()
+        reveal(otherEpisodes)
+        XCTAssertEqual(otherEpisodes.value as? String, "1")
+        app.navigationBars.buttons["BackButton"].tap()
+        let copy = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "home-section-home-upcoming-")).firstMatch
+        reveal(copy)
+        XCTAssertTrue(copy.label.contains("Movie nights"), copy.label)
+        copy.tap()
+        reveal(otherEpisodes)
+        XCTAssertEqual(otherEpisodes.value as? String, "0")
+    }
+
+    func testUpcomingLayoutCanBeSavedAndReset() {
+        app.launchArguments = ["--collection-settings-fixture", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        openHomeSections()
+        let row = app.buttons["home-section-home-upcoming"]
+        let layout = app.buttons["collection-section-card-style"]
+        for choice in ["Landscape", "Default"] {
+            reveal(row)
+            row.tap()
+            XCTAssertTrue(layout.waitForExistence(timeout: 5))
+            if choice == "Default" { XCTAssertEqual(layout.value as? String, "Landscape") }
+            layout.tap()
+            app.buttons[choice].tap()
+            XCTAssertEqual(app.buttons["collection-section-title-logo"].exists, choice == "Landscape")
+            app.buttons["home-section-name-save"].tap()
+            XCTAssertTrue(app.navigationBars["Home rows"].waitForExistence(timeout: 5))
+        }
+        reveal(row)
+        row.tap()
+        XCTAssertTrue(layout.waitForExistence(timeout: 5))
+        XCTAssertEqual(layout.value as? String, "Default")
+    }
+
     func testHomeRowPresetsRequireConfirmationAndKeepRowsEditable() {
         openSettingsPage("Customize Home")
         openHomeSections()
@@ -2994,7 +3553,9 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     func testHomeRowNativeDragReordersAndPersists() {
-        openSettingsPage("Customize Home")
+        openSettingsPage("Screens & Navigation")
+        app.buttons["screens-home"].tap()
+        XCTAssertTrue(app.navigationBars["Home"].waitForExistence(timeout: 3))
         let hero = app.buttons["home-section-hero"]
         let heroLabel = hero.label
         openHomeSections()
@@ -3151,36 +3712,47 @@ final class SettingsInteractionTests: XCTestCase {
         XCTAssertTrue(add.waitForExistence(timeout: 10), app.debugDescription)
         add.tap()
         app.buttons["home-add-collection"].tap()
+        XCTAssertTrue(app.navigationBars["Create row"].waitForExistence(timeout: 5))
+        let source = app.buttons["collection-section-source"]
+        let layout = app.buttons["collection-section-card-style"]
+        let done = app.buttons["home-content-done"]
+        source.tap()
+        app.buttons["home-content-collections"].tap()
         let weekend = button("Weekend picks")
         XCTAssertTrue(weekend.waitForExistence(timeout: 5), app.debugDescription)
         weekend.tap()
+        XCTAssertTrue(weekend.isSelected, app.debugDescription)
+        done.tap()
+        XCTAssertTrue(app.buttons["Remove Weekend picks"].waitForExistence(timeout: 3), app.debugDescription)
+        done.tap()
         XCTAssertTrue(app.navigationBars["Create row"].waitForExistence(timeout: 5), app.debugDescription)
-        let landscape = app.segmentedControls.buttons["Landscape"]
-        XCTAssertTrue(landscape.exists, app.debugDescription)
-        landscape.tap()
+        layout.tap()
+        app.buttons["Landscape"].tap()
         XCTAssertTrue(app.staticTexts["Orbit"].waitForExistence(timeout: 5), app.debugDescription)
         capture("collection-section-created-from-picker")
-
-        let source = app.buttons["collection-section-source"]
-        reveal(source)
+        let save = app.buttons["collection-section-save"]
+        save.tap()
+        XCTAssertTrue(app.navigationBars["Add row"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons["BackButton"].tap()
+        XCTAssertTrue(app.navigationBars["Home rows"].waitForExistence(timeout: 5))
+        reveal(weekend)
+        weekend.tap()
+        XCTAssertTrue(app.navigationBars["Edit row"].waitForExistence(timeout: 5))
         source.tap()
+        app.buttons["home-content-collections"].tap()
         let favorites = button("Favorites")
         XCTAssertTrue(favorites.waitForExistence(timeout: 5), app.debugDescription)
         favorites.tap()
-        XCTAssertTrue(app.navigationBars["Create row"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Favorites"].exists, app.debugDescription)
-        XCTAssertTrue(landscape.isSelected)
-        let save = app.buttons["collection-section-save"]
-        reveal(save)
+        weekend.tap()
+        done.tap()
+        done.tap()
+        XCTAssertEqual(layout.value as? String, "Landscape")
         save.tap()
-        XCTAssertTrue(app.navigationBars["Add row"].waitForExistence(timeout: 5))
-        app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(app.navigationBars["Home rows"].waitForExistence(timeout: 5))
-        let section = button("Favorites")
-        reveal(section)
-        section.tap()
-        XCTAssertTrue(app.navigationBars["Edit section"].waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(landscape.isSelected)
+        reveal(favorites)
+        favorites.tap()
+        XCTAssertTrue(app.navigationBars["Edit row"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(layout.value as? String, "Landscape")
         XCTAssertTrue(app.staticTexts["Orbit"].waitForExistence(timeout: 5))
         capture("collection-section-reopened-after-saving")
     }
@@ -3258,7 +3830,7 @@ final class SettingsInteractionTests: XCTestCase {
 
     private func categoryButton(_ title: String) -> XCUIElement {
         let identifiers = [
-            "Playback": "playback", "Subtitles": "subtitles", "Live TV": "liveTV",
+            "Playback": "playback", "Subtitles": "subtitles", "Trailers & music": "trailersAndMusic", "Live TV": "liveTV",
             "Libraries": "libraries", "Appearance": "appearance",
             "Screens & Navigation": "screensNavigation", "Trackers": "trackers", "Language": "language"
         ]

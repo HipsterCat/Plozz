@@ -372,18 +372,21 @@ public struct ProfileSourceDetail<LiveControls: View>: View {
         let options = Picker("Live stream format", selection: selection) {
             ForEach(XtreamLiveFormat.allCases, id: \.self) { Text(verbatim: $0.label).tag($0) }
         }.pickerStyle(.inline)
-        let label = LabeledContent {
-            SettingsMenuValue(Text(verbatim: selected.label))
-        } label: { Label("Live stream format", systemImage: "bolt.horizontal") }
         return Group {
             #if os(tvOS)
-            Menu { options } label: { label }.menuStyle(.button)
-                .settingsSearchAnchor("source-live-stream-format")
+            Menu { options } label: {
+                LabeledContent {
+                    SettingsMenuValue(Text(verbatim: selected.label))
+                } label: { Label("Live stream format", systemImage: "bolt.horizontal") }
+            }
+            .menuStyle(.button)
             #else
-            SettingsControlMenu { options } label: { label }
-                .settingsSearchAnchor("source-live-stream-format")
+            SettingsControlMenu("Live stream format", value: Text(verbatim: selected.label), icon: "bolt.horizontal") {
+                options
+            }
             #endif
         }
+        .settingsSearchAnchor("source-live-stream-format")
         .accessibilityLabel(Text("Live stream format"))
         .accessibilityValue(Text(verbatim: selected.label))
         .accessibilityIdentifier("source-live-stream-format")
@@ -418,6 +421,14 @@ public struct ProfileSourceDetail<LiveControls: View>: View {
         if let error = scope.libraryFailures[accountID] {
             SettingsSectionGroup {
                 InlineErrorMessage(Text(error.userMessage))
+                #if os(iOS)
+                if account.server.provider == .plex, error == .serverUnreachable {
+                    PlozziOSPlexNetworkRecovery(server: account.server, failure: error) {
+                        if let (scope, _, _) = current { await scope.reloadLibraries() }
+                    }
+                    .id(account.connectionScopeKey)
+                }
+                #endif
                 Button("Retry") { Task { if let (scope, _, _) = current { await scope.reloadLibraries() } } }
                     .settingsActionRow()
             }

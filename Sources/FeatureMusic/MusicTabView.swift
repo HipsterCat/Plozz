@@ -43,7 +43,6 @@ public struct MusicTabView<LandingActions: View>: View {
     private let appTheme: AppTheme
     private let musicPlayer: MusicPlayerSettingsModel
     private let onNavigateBack: (() -> Void)?
-    private let namespace: String?
     private let landingActions: LandingActions
     private let keepsNavigationBar: Bool
     #if os(iOS)
@@ -62,29 +61,22 @@ public struct MusicTabView<LandingActions: View>: View {
     @Binding var showNowPlaying: Bool
     @State private var layoutModel: MusicLandingLayoutModel
 
-    public init(accounts: [ResolvedAccount], visibleLibraryIDs: [String: [String]] = [:], controller: AudioPlaybackController, authenticatedHTTPResolver: any AuthenticatedHTTPResourceResolving, appTheme: AppTheme = .system, musicPlayer: MusicPlayerSettingsModel, showNowPlaying: Binding<Bool>, navigation: MusicNavigation? = nil, namespace: String? = nil, onNavigateBack: (() -> Void)? = nil, keepsNavigationBar: Bool = false, @ViewBuilder landingActions: () -> LandingActions = { EmptyView() }) {
+    public init(accounts: [ResolvedAccount], profileID: String, visibleLibraryIDs: [String: [String]] = [:], controller: AudioPlaybackController, authenticatedHTTPResolver: any AuthenticatedHTTPResourceResolving, appTheme: AppTheme = .system, musicPlayer: MusicPlayerSettingsModel, showNowPlaying: Binding<Bool>, navigation: MusicNavigation? = nil, namespace: String? = nil, onNavigateBack: (() -> Void)? = nil, keepsNavigationBar: Bool = false, @ViewBuilder landingActions: () -> LandingActions = { EmptyView() }) {
         self.context = MusicContext(
             accounts: accounts,
-            visibleLibraryIDs: visibleLibraryIDs.isEmpty ? nil : visibleLibraryIDs
+            visibleLibraryIDs: visibleLibraryIDs.isEmpty ? nil : visibleLibraryIDs,
+            profileID: profileID
         )
         self.controller = controller
         self.authenticatedHTTPResolver = authenticatedHTTPResolver
         self.appTheme = appTheme
         self.musicPlayer = musicPlayer
         self.onNavigateBack = onNavigateBack
-        self.namespace = namespace
         self.landingActions = landingActions()
         self.keepsNavigationBar = keepsNavigationBar
         self._showNowPlaying = showNowPlaying
         self._navigation = State(initialValue: navigation ?? MusicNavigation())
         self._layoutModel = State(initialValue: MusicLandingLayoutModel(store: MusicLandingLayoutStore(namespace: namespace)))
-    }
-
-    private var landingID: [String] {
-        [namespace ?? ""] + context.accounts.flatMap {
-            [$0.account.id, $0.account.server.identityKey, $0.credentialRevision.rawValue.uuidString,
-             $0.provider.session.userID, $0.plexHomeUserID ?? ""]
-        } + [MusicLandingCache.key(visibleLibraryIDs: context.visibleLibraryIDs ?? [:])]
     }
 
     public var body: some View {
@@ -98,7 +90,7 @@ public struct MusicTabView<LandingActions: View>: View {
                 layout: layoutModel.layout,
                 landingActions: { landingActions }
             )
-            .id(landingID)
+            .id(context.landingCacheKey)
             .navigationDestination(for: MusicRoute.self) { route in
                 destination(for: route)
             }
@@ -213,15 +205,45 @@ public struct MusicTabView<LandingActions: View>: View {
 
 // MARK: - Playback starting helper
 
+/// External browsers use the same stream, lyrics and reporting pipeline as the
+/// Music tab, but must revalidate their source even after a browse page closes.
+@MainActor
+public func playMusicQueue(
+    _ tracks: [MusicTrack], startingAt index: Int, from source: ResolvedMusicAccount,
+    using controller: AudioPlaybackController, authenticatedHTTPResolver: any AuthenticatedHTTPResourceResolving,
+    isAuthorized: @escaping @MainActor () -> Bool
+) {
+    guard isAuthorized(), tracks.indices.contains(index),
+          tracks.allSatisfy({ $0.sourceAccountID == source.accountID }) else { return }
+    // The controller treats the current song as a resume. Selecting its album
+    // after playing it from Recents still needs to install the full album queue.
+    if controller.currentTrack?.isSameQueueEntry(as: tracks[index]) == true,
+       !controller.queue.elementsEqual(tracks, by: { $0.isSameQueueEntry(as: $1) }) {
+        controller.stop()
+    }
+    controller.play(
+        tracks: tracks, startIndex: index,
+        resolveStreamURL: streamURLResolver(
+            for: source.provider, authenticatedHTTPResolver: authenticatedHTTPResolver,
+            expectedAccountID: source.accountID, isAuthorized: isAuthorized
+        ),
+        resolveLyrics: lyricsResolver(for: source.provider, isAuthorized: isAuthorized),
+        refreshLyrics: lyricsRefresher(for: source.provider, isAuthorized: isAuthorized),
+        reportPlayback: playbackReporter(for: source.provider, isAuthorized: isAuthorized)
+    )
+}
+
 /// Builds a stream resolver bound to a music provider, so the engine can
 /// advance through a queue without coupling to any concrete provider.
 @MainActor
 func streamURLResolver(
     for provider: any MusicProvider,
-    authenticatedHTTPResolver: any AuthenticatedHTTPResourceResolving
+    authenticatedHTTPResolver: any AuthenticatedHTTPResourceResolving,
+    expectedAccountID: String? = nil, isAuthorized: @escaping @MainActor () -> Bool = { true }
 ) -> AudioPlaybackController.StreamURLResolver {
     { track in
-        guard let info = try? await provider.audioPlaybackInfo(for: track.id, queueContext: nil) else {
+        guard isAuthorized(), let info = try? await provider.audioPlaybackInfo(for: track.id, queueContext: nil),
+              isAuthorized() else {
             return nil
         }
         let url: URL
@@ -229,7 +251,8 @@ func streamURLResolver(
         case .publicURL(let source):
             url = source.url
         case .authenticatedHTTP(let locator):
-            guard let resolved = try? await authenticatedHTTPResolver.resolve(locator) else {
+            guard expectedAccountID == nil || locator.accountID == expectedAccountID,
+                  let resolved = try? await authenticatedHTTPResolver.resolve(locator), isAuthorized() else {
                 return nil
             }
             url = resolved
@@ -257,7 +280,8 @@ func streamURLResolver(
 /// Reporting is best-effort: a failure is logged and swallowed so it can never
 /// surface as a playback error (matching the video player's tolerance).
 @MainActor
-func playbackReporter(for provider: any MusicProvider) -> AudioPlaybackController.PlaybackReporter? {
+func playbackReporter(for provider: any MusicProvider, isAuthorized: @escaping @MainActor () -> Bool = { true })
+    -> AudioPlaybackController.PlaybackReporter? {
     guard let media = provider as? MediaProvider else {
         // Every real provider (Jellyfin/Plex) is also a MediaProvider, so this
         // should never happen — log it if it ever does, so a silent absence of
@@ -276,6 +300,7 @@ func playbackReporter(for provider: any MusicProvider) -> AudioPlaybackControlle
     let scrobbleThreshold = 0.80
 
     return { track, event, positionSeconds, durationSeconds in
+        guard isAuthorized() else { return }
         let progress = PlaybackProgress(
             itemID: track.id,
             playSessionID: nil,
@@ -297,7 +322,7 @@ func playbackReporter(for provider: any MusicProvider) -> AudioPlaybackControlle
         // (100%); a near-complete skip still crosses the ~80% bar. `durationSeconds`
         // is the engine-resolved length, so a track whose metadata omitted a
         // duration still scrobbles. Best-effort.
-        if event == .stop, let scrobbler = plexScrobbler,
+        if event == .stop, isAuthorized(), let scrobbler = plexScrobbler,
            durationSeconds > 0,
            positionSeconds >= durationSeconds * scrobbleThreshold {
             do {
@@ -350,11 +375,15 @@ private func lyricsCacheKey(for track: MusicTrack) -> String {
 /// Each result carries its own source tag (Jellyfin/Plex/LRCLIB) for the
 /// attribution badge.
 @MainActor
-func lyricsResolver(for provider: any MusicProvider) -> AudioPlaybackController.LyricsResolver {
+func lyricsResolver(for provider: any MusicProvider, isAuthorized: @escaping @MainActor () -> Bool = { true })
+    -> AudioPlaybackController.LyricsResolver {
     { track, context in
+        let unavailable = AudioPlaybackController.LyricsResolution(lyrics: nil, staySilent: true)
+        guard isAuthorized() else { return unavailable }
         let key = lyricsCacheKey(for: track)
         // L1: in-memory memo for this session.
         if let cached = await LyricsMemoCache.shared.value(for: key) {
+            guard isAuthorized() else { return unavailable }
             return AudioPlaybackController.LyricsResolution(
                 lyrics: cached,
                 staySilent: cached == nil
@@ -367,7 +396,9 @@ func lyricsResolver(for provider: any MusicProvider) -> AudioPlaybackController.
         // background (debounced) so a song that *later* gains an LRCLIB upload
         // still surfaces without the user doing anything.
         if let cached = await LyricsDiskCache.shared.cached(key) {
+            guard isAuthorized() else { return unavailable }
             await LyricsMemoCache.shared.set(cached, for: key)
+            guard isAuthorized() else { return unavailable }
             return AudioPlaybackController.LyricsResolution(
                 lyrics: cached,
                 staySilent: cached == nil
@@ -376,8 +407,10 @@ func lyricsResolver(for provider: any MusicProvider) -> AudioPlaybackController.
         // L3: title heuristic for explicitly-marked instrumental/karaoke
         // tracks. We still persist this through the cache layers so we don't
         // re-evaluate it on every play.
+        guard isAuthorized() else { return unavailable }
         if isExplicitlyInstrumental(title: track.title) {
             await LyricsMemoCache.shared.set(nil, for: key)
+            guard isAuthorized() else { return unavailable }
             await LyricsDiskCache.shared.store(nil, for: key)
             return AudioPlaybackController.LyricsResolution(
                 lyrics: nil,
@@ -392,6 +425,7 @@ func lyricsResolver(for provider: any MusicProvider) -> AudioPlaybackController.
             provider: provider,
             allowTitleOnlyFallback: context == .visible
         )
+        guard isAuthorized() else { return unavailable }
         // Only persist a result we actually trust. A positive (lyrics found) is
         // always trustworthy; a negative is trustworthy only when at least one
         // source was reachable. An offline/unreachable negative is cached in
@@ -401,7 +435,9 @@ func lyricsResolver(for provider: any MusicProvider) -> AudioPlaybackController.
         let trustworthy = resolution.lyrics != nil || resolution.isAuthoritative
         if trustworthy {
             await LyricsMemoCache.shared.set(resolution.lyrics, for: key)
+            guard isAuthorized() else { return unavailable }
             await LyricsDiskCache.shared.store(resolution.lyrics, for: key)
+            guard isAuthorized() else { return unavailable }
         }
         return AudioPlaybackController.LyricsResolution(
             lyrics: resolution.lyrics,
@@ -425,8 +461,10 @@ func lyricsResolver(for provider: any MusicProvider) -> AudioPlaybackController.
 /// result, `touch`es the disk entry so the debounce clock resets and we
 /// don't re-check this track again until the next window.
 @MainActor
-func lyricsRefresher(for provider: any MusicProvider) -> AudioPlaybackController.LyricsRefresher {
+func lyricsRefresher(for provider: any MusicProvider, isAuthorized: @escaping @MainActor () -> Bool = { true })
+    -> AudioPlaybackController.LyricsRefresher {
     { track in
+        guard isAuthorized() else { return nil }
         let key = lyricsCacheKey(for: track)
         // Skip if we recently re-checked. 7 days is long enough that an
         // instrumental track on heavy rotation costs effectively zero network
@@ -436,6 +474,7 @@ func lyricsRefresher(for provider: any MusicProvider) -> AudioPlaybackController
         if let age = await LyricsDiskCache.shared.entryAge(key), age < refreshDebounce {
             return nil
         }
+        guard isAuthorized() else { return nil }
         // This re-checks the track the user is currently looking at (it went
         // `.silent`), so it earns the full title-only fallback like a visible
         // resolve.
@@ -447,13 +486,14 @@ func lyricsRefresher(for provider: any MusicProvider) -> AudioPlaybackController
         // Don't change anything if the device is offline — leave the existing
         // entry intact and let a future play try again. We only "consume" the
         // debounce window on an authoritative response.
-        guard resolution.isAuthoritative else { return nil }
+        guard isAuthorized(), resolution.isAuthoritative else { return nil }
         if let lyrics = resolution.lyrics, !lyrics.isEmpty, lyrics.isSynced {
             // Found new lyrics — promote into both caches so the next play
             // resolves them instantly from L2 with no refresh needed.
             await LyricsMemoCache.shared.set(lyrics, for: key)
+            guard isAuthorized() else { return nil }
             await LyricsDiskCache.shared.store(lyrics, for: key)
-            return lyrics
+            return isAuthorized() ? lyrics : nil
         } else {
             // Still nothing — reset the debounce clock without changing the
             // stored answer so we don't re-check again for another week.

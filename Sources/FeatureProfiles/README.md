@@ -46,7 +46,18 @@ household multi-user UI on top of `CoreModels.ProfileStore`.
   unlock state, source enablement, or Kids restrictions. It does not add a local
   PIN gate; live Plex checks still decide whether authorization is required.
 - `ProfilePhotoCandidate` — value type for profile photos borrowed from
-  connected accounts and Plex Home users.
+  connected accounts and Plex Home users. A choice follows the server identity,
+  even when its photo moves to a different URL. Both apps refresh eligible
+  connected sources at launch and on foreground return. Emby/Jellyfin and
+  Subsonic supply authenticated image bytes; Plex and Silo supply image URLs.
+  An unchanged URL can return new pixels. Thumbnails are cached locally without
+  credentials. Offline or failed requests keep the last photo; a confirmed
+  removal restores the fallback without forgetting the selection.
+  When Plex refuses Home roster access with a server-scoped token, saved
+  public Plex thumbnails can refresh without switching users. An untouched
+  suggested avatar follows the linked identity, or a single explicitly selected
+  non-Plex login when there is no other identity. An ambiguous household
+  selection never chooses a photo. Picking a symbol or emoji opts out.
 - `ProfileActionsList` — shared profile management actions. Settings pages use
   separate native groups for appearance/locks/Kids, device-wide automatic sign-in,
   and deletion; mobile groups own row insets rather than wrapping padded rows.
@@ -85,6 +96,13 @@ household multi-user UI on top of `CoreModels.ProfileStore`.
   household accounts. Saved IDs remain available for sync and reconnection.
   New profiles start empty. On upgrade, a legacy profile without a selection
   keeps the accounts it previously used; it does not gain later additions.
+  Migration reads the saved account IDs, not the credentials for each server.
+  An unavailable network share cannot hide other servers or block the restore
+  of a profile's already selected servers.
+  If conversion is interrupted before a viewer's selection is available, sync
+  keeps its last known copy without granting access from it. A retry that finds
+  conversion already finished reloads each viewer's saved selection, including
+  removals.
   For a single existing profile only, an exact saved Live TV source reference
   can offer explicit restoration of a formerly active playlist. Other profiles,
   playlists sharing an address, and unreferenced accounts are never candidates.
@@ -142,17 +160,25 @@ household multi-user UI on top of `CoreModels.ProfileStore`.
   can become the selected viewer; choosing everyone seeds it with the Home
   admin when present.
   A same-server reconnect restores the previous bindings and source choices,
-  even when the initiating profile was not one of them. A batch that includes
-  another, new server asks only about the new server. Unavailable membership
+  even when the initiating profile was not one of them. **Add Source** is
+  different: selecting a household server that isn't connected to this viewer
+  opens its normal Plex Home choice, or library selection if there's no Home.
+  Servers already connected to the viewer keep their choices. Unavailable membership
   storage, a failed Home-user lookup, a changed initiating profile, and a
   stale server credential do not authorize an owner sign-in.
   Import preserves existing profiles and their customization. New profiles have
   non-authorizing Plex Home import provenance (owner and Home-user identity).
+  Before sign-out, older profiles with local bindings acquire this provenance
+  only if every bound account identifies the same owner and Home user. A later
+  sign-in can reuse that profile without matching names or bypassing its PIN.
   It syncs with the profile so an explicit import on another device can reuse
   that profile without matching names or transferring authentication. Existing
   device-local bindings take precedence; changing the mapped Home user clears
   the provenance. Older profiles without provenance and existing duplicate
-  profiles are not automatically merged.
+  profiles are not automatically merged. If multiple Plozz profiles share a
+  Plex user, connecting that user keeps the initiating profile when it matches.
+  Otherwise the viewer chooses which matching local profile to connect.
+  Choosing a different Plex user needs no decision about the shared identity.
   New profiles have explicit membership in that login's selected Plex servers,
   their own Home-user bindings/photos, and the normal setup gate. Existing
   profiles keep their names, locks, settings and unrelated sources.

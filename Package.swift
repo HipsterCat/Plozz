@@ -101,8 +101,8 @@ let package = Package(
         // Powers the native HLS-fMP4 remux path for MKV → DoVi + Atmos + seek.
         // See docs/playback-engines.md for integration and fork corrections.
         //
-        // Pinned to the playback-corrected fork integrating upstream 7.66.0
-        // (8e74bbb5cfde75287305c535c243c1ef9d96549c). This retains Plozz's
+        // Pinned to the playback-corrected fork integrating upstream 7.82.0
+        // (422784f7f1309129537f307decddb29acb093062). This retains Plozz's
         // AAC timing, ASS duration, dynamic linkage, frame/cache APIs and privacy manifest,
         // plus bounded position-aware compressed-source preparation and older-runtime cleanup.
         //
@@ -271,13 +271,13 @@ let package = Package(
         // Native media-selection IPC uses bounded off-main readers during media-service stalls.
         // Selective P7 conversion requires positive MEL/FEL evidence; unknown P7 keeps HDR10.
         // Buffered direct-rendering PCM supports audio-only sync correction without seeking.
-        // 7.75.0 with Plozz playback fixes; Aether owns FFmpegBuild 3.19.1.
+        // 7.78.0 keeps Plozz's bounded native subtitle reads and gates MetalFX at tvOS 27.2.
         localASSEngine.map { .package(path: $0, traits: ["DolbyVisionFelCurves"]) } ?? .package(
             url: "https://github.com/brandomoore/AetherEngine",
-            revision: "6c5bc85ad3507cea9cfff762e2090dd0d45d5813",
+            revision: "83fa3aa26960eaadb0da25ccdf974387a7b64514",
             traits: ["DolbyVisionFelCurves"]
         ),
-        // NOTE: FFmpegBuild (FFmpeg n8.1.x media libraries) and LibDovi (Dolby Vision
+        // NOTE: FFmpegBuild (FFmpeg n9.1 media libraries) and LibDovi (Dolby Vision
         // RPU parser) are transitive dependencies — AetherEngine declares and
         // consumes them. Object-audio conversion traits are intentionally disabled.
         // The retired hybrid-engine target needed
@@ -511,8 +511,12 @@ let package = Package(
             dependencies: ["CoreModels", "CoreNetworking", "PlozzCoreUI", "FeatureHomeCore", "HeroUI", "MetadataKit", "TopShelfKit", "RatingsService"]
         ),
         .target(
+            name: "OpenSubtitlesService",
+            dependencies: ["CoreModels", "CoreNetworking", "CoreSecureStore"]
+        ),
+        .target(
             name: "FeaturePlayback",
-            dependencies: ["CoreModels", "CoreNetworking", "PlozzCoreUI", "TraktService", "MetadataKit"],
+            dependencies: ["CoreModels", "CoreNetworking", "PlozzCoreUI", "TraktService", "MetadataKit", "OpenSubtitlesService"],
             resources: [.process("Resources")],
             linkerSettings: [
                 // Force-link AVKit on tvOS so its `UIWindow (AVAdditions)`
@@ -526,7 +530,7 @@ let package = Package(
         ),
         .target(
             name: "FeatureSearchCore",
-            dependencies: ["CoreModels"]
+            dependencies: ["CoreModels", "CoreNetworking"]
         ),
         .target(
             name: "FeatureSearch",
@@ -542,7 +546,7 @@ let package = Package(
         ),
         .target(
             name: "FeatureSettings",
-            dependencies: ["CoreModels", "PlozzCoreUI", "CoreNetworking", "CrashReporting", "FeatureProfiles", "TraktService", "WetrakrService", "PublicMetaDBService", "SeerService", "SimklService", "AniListService", "MALService", "LastFmService"]
+            dependencies: ["CoreModels", "PlozzCoreUI", "CoreNetworking", "CrashReporting", "FeatureProfiles", "TraktService", "WetrakrService", "PublicMetaDBService", "SeerService", "SimklService", "AniListService", "MALService", "LastFmService", "OpenSubtitlesService"]
         ),
         .target(
             name: "FeatureProfiles",
@@ -585,7 +589,7 @@ let package = Package(
 
         // MARK: Top Shelf (shared with the tvOS Top Shelf extension)
         //
-        // `TopShelfSnapshot` + `TopShelfStore` are Foundation-only and are also
+        // `TopShelfSnapshot` + `TopShelfStore` have no package dependencies and are also
         // compiled directly into the Top Shelf extension by source path (see
         // project.yml). `TopShelfPublisher` imports CoreModels and is therefore
         // app-only — the extension never compiles it.
@@ -1063,8 +1067,12 @@ let package = Package(
             dependencies: ["CoreModels", "PlozzCoreUI", "TestSupportPerformance"]
         ),
         .testTarget(
+            name: "CoreSecureStoreTests",
+            dependencies: ["CoreSecureStore", "CoreModels"]
+        ),
+        .testTarget(
             name: "CrashReportingTests",
-            dependencies: ["CrashReporting"]
+            dependencies: ["CrashReporting", "TestSupportNetworking"]
         ),
         .testTarget(
             name: "FeatureWatchlistCoreTests",
@@ -1081,9 +1089,9 @@ let package = Package(
         .testTarget(
             name: "AppRuntimeTests",
             dependencies: [
-                "AppRuntime", "CoreModels", "FeatureAuthCore", "CrashReporting", "FeatureHomeCore",
+                "AppRuntime", "CoreModels", "FeatureAuthCore", "CrashReporting", "FeatureHomeCore", "FeatureSearchCore",
                 .target(name: "FeatureHome", condition: .when(platforms: [.tvOS])),
-                "FeatureSyncCloud", "TestSupportPerformance", "TestSupportNetworking"
+                "FeatureSyncCloud", "MediaTransportCore", "ProviderShare", "TestSupportPerformance", "TestSupportNetworking"
             ]
         ),
         .testTarget(
@@ -1112,7 +1120,7 @@ let package = Package(
         ),
         .testTarget(
             name: "ProviderJellyfinTests",
-            dependencies: ["ProviderJellyfin", "ProviderPlex", "CoreModels", "CoreNetworking", "TestSupportPerformance"]
+            dependencies: ["ProviderJellyfin", "ProviderPlex", "CoreModels", "CoreNetworking", "CoreSecureStore", "TestSupportPerformance"]
         ),
         .testTarget(
             name: "ProviderSiloTests",
@@ -1164,7 +1172,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SeerServiceTests",
-            dependencies: ["SeerService", "CoreModels", "CoreNetworking"]
+            dependencies: ["SeerService", "CoreModels", "CoreNetworking", "FeatureSearchCore", "TestSupportPerformance"]
         ),
         .testTarget(
             name: "FeatureAuthTests",
@@ -1208,7 +1216,7 @@ let package = Package(
         ),
         .testTarget(
             name: "FeaturePlaybackTests",
-            dependencies: ["FeaturePlayback", "CoreModels", "PlozzCoreUI", "TestSupportPerformance", "TestSupportNetworking"]
+            dependencies: ["FeaturePlayback", "CoreModels", "PlozzCoreUI", "CoreNetworking", "CoreSecureStore", "OpenSubtitlesService", "TestSupportPerformance", "TestSupportNetworking"]
         ),
         .testTarget(
             name: "ProviderPlaybackIntegrationTests",
@@ -1307,7 +1315,9 @@ let package = Package(
                 "TestSupportPerformance",
                 .product(name: "AetherEngine", package: "AetherEngine"),
             ],
-            resources: [.copy("Fixtures")],
+            resources: [.copy("Fixtures"),
+                        .copy("../SubtitlePresentationSupport/Fixtures/hevc-empty-sdtp-init.mp4"),
+                        .copy("../SubtitlePresentationSupport/Fixtures/hevc-empty-sdtp-0.m4s")],
             swiftSettings: assEngineSettings
         ),
     ],

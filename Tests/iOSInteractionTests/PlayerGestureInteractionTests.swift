@@ -11,10 +11,16 @@ final class PlayerGestureInteractionTests: XCTestCase {
         XCUIDevice.shared.orientation = .landscapeLeft
         app = XCUIApplication(bundleIdentifier: "com.thatcube.Plozz.PresentationHost")
         app.launchArguments = ["--rotation-player-fixture", "--gesture-player-fixture", "--auto"]
+        openPlayerAndRevealControls()
+    }
+
+    private func openPlayerAndRevealControls() {
         app.launch()
         XCTAssertTrue(app.buttons["Open rotation player"].waitForExistence(timeout: 10))
         app.buttons["Open rotation player"].tap()
-        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 25), app.debugDescription)
+        XCTAssertTrue(app.buttons["Show controls"].waitForExistence(timeout: 25), app.debugDescription)
+        point(x: 0.5, y: 0.28).tap()
+        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 3), app.debugDescription)
     }
 
     override func tearDown() {
@@ -80,8 +86,9 @@ final class PlayerGestureInteractionTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["player-gesture-skip-total"].exists)
         app.buttons["Play"].tap()
         XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 3))
-        app.buttons["Playback options"].tap()
-        XCTAssertTrue(app.buttons["Playback Speed"].waitForExistence(timeout: 3))
+        app.buttons["player-settings"].tap()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Playback Speed'")).firstMatch.tap()
+        XCTAssertTrue(app.buttons["1.25×"].waitForExistence(timeout: 3))
         XCTAssertFalse(app.staticTexts["player-gesture-skip-total"].exists)
     }
 
@@ -104,9 +111,9 @@ final class PlayerGestureInteractionTests: XCTestCase {
         XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 3))
     }
 
-    func testPinchFillsThenFitsSafeAreaWithoutReloadingVideo() {
+    func testPinchFillsThenFitsTheWindowWithoutReloadingVideo() {
         let surface = app.otherElements["gesture-pinch-area"].firstMatch
-        XCTAssertTrue(app.staticTexts["gesture-video-fit"].wait(for: \.label, toEqual: "safe", timeout: 5))
+        XCTAssertTrue(app.staticTexts["gesture-video-fit"].wait(for: \.label, toEqual: "fitted", timeout: 5))
         point(x: 0.5, y: 0.28).tap()
         XCTAssertTrue(app.buttons["Pause"].waitForNonExistence(timeout: 3))
         surface.pinch(withScale: 1.6, velocity: 1)
@@ -114,12 +121,12 @@ final class PlayerGestureInteractionTests: XCTestCase {
                       app.debugDescription)
         capture("edge-to-edge-fill")
         surface.pinch(withScale: 0.6, velocity: -1)
-        XCTAssertTrue(app.staticTexts["gesture-video-fit"].wait(for: \.label, toEqual: "safe", timeout: 5),
+        XCTAssertTrue(app.staticTexts["gesture-video-fit"].wait(for: \.label, toEqual: "fitted", timeout: 5),
                       app.debugDescription)
         XCTAssertEqual(app.staticTexts["rotation-load-count"].label, "Loads 1")
-        capture("safe-area-fit")
+        capture("whole-frame-fit")
         XCUIDevice.shared.orientation = .landscapeRight
-        XCTAssertTrue(app.staticTexts["gesture-video-fit"].wait(for: \.label, toEqual: "safe", timeout: 5))
+        XCTAssertTrue(app.staticTexts["gesture-video-fit"].wait(for: \.label, toEqual: "fitted", timeout: 5))
     }
 
     func testVerticalBrightnessSwipeShowsLevelWithoutSeekingOrRevealingTimeline() throws {
@@ -288,10 +295,7 @@ final class PlayerGestureInteractionTests: XCTestCase {
     func testDisabledLevelGesturesPreserveTapSkipping() throws {
         app.terminate()
         app.launchArguments.append("--no-level-gestures")
-        app.launch()
-        XCTAssertTrue(app.buttons["Open rotation player"].waitForExistence(timeout: 10))
-        app.buttons["Open rotation player"].tap()
-        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 25))
+        openPlayerAndRevealControls()
         let brightness = try XCTUnwrap(Double(app.staticTexts["gesture-screen-brightness"].label))
         let volume = try XCTUnwrap(Double(app.staticTexts["gesture-system-volume"].label))
         for x in [0.18, 0.82] {

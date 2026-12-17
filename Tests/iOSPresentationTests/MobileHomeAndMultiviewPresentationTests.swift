@@ -4,6 +4,7 @@ import CoreText
 @testable import PlozzCoreUI
 import FeatureLiveTVCore
 import FeatureHomeCore
+@testable import SeerService
 @testable import FeatureSettings
 import SwiftUI
 import UIKit
@@ -306,7 +307,7 @@ final class MobileHomeAndMultiviewPresentationTests: XCTestCase {
                         .environment(\.plozzMetrics, .standard)
                         .environment(\.plozzCardCaptionsHidden, true)
                     )
-                    try await settle(window)
+                    try await waitForArtworkFallbackTitles(["Episode 5"], in: window)
                     let image = snapshot(window, name: "episode-placeholder-\(mode)-\(upcoming)")
                     let observations = try text(image)
                     _ = try textFrame("Episode 5", observations: observations, size: image.size)
@@ -348,7 +349,7 @@ final class MobileHomeAndMultiviewPresentationTests: XCTestCase {
                     .environment(\.plozzCardCaptionsHidden, true)
                     .environment(\.plozzMetrics, .touch(density: .standard))
                 )
-                try await settle(window)
+                try await waitForArtworkFallbackTitles(["Films", "Episode 5"], in: window)
                 let image = snapshot(window, name: "rejected-and-spoiler-placeholders-\(mode)")
                 let observations = try text(image)
                 for name in ["Family", "Films", "Episode 5"] {
@@ -531,6 +532,52 @@ final class MobileHomeAndMultiviewPresentationTests: XCTestCase {
         try await checkEpisodeProtection(inHero: false)
     }
 
+    func testUpcomingInlineEpisodeReleaseStaysReadableWithAndWithoutSpoilers() async throws {
+        let app = PlozziOSAppModel()
+        let original = app.settings.spoilers.settings
+        defer { app.settings.spoilers.settings = original }
+        let episode = MediaItem(
+            id: "upcoming:fixture:s2e7", title: "The Hidden Room", kind: .episode,
+            seasonNumber: 2, episodeNumber: 7,
+            backdropURL: try await posterArtwork(size: CGSize(width: 320, height: 180), striped: true),
+            scheduledAirDate: try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 1, to: Date()))
+        )
+        try await withWindow { window, host in
+            host.safeAreaRegions = []
+            window.frame.size = CGSize(width: 390, height: 300)
+            for (enabled, mode, captions) in [
+                (false, SpoilerSettings.Mode.blur, CardCaptionPreference.show),
+                (true, .blur, .show), (true, .placeholder, .hide)
+            ] {
+                app.settings.spoilers.settings = .init(isEnabled: enabled, mode: mode)
+                host.rootView = AnyView(
+                    PlozziOSInlineEpisodeEntry(episode: episode, episodes: [episode], onPlay: { _, _ in })
+                        .padding(16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .background(Color.black)
+                        .environment(app)
+                        .environment(\.colorScheme, .dark)
+                        .environment(\.horizontalSizeClass, .compact)
+                        .environment(\.plozzCardCaptionSettings, .init(preference: captions))
+                )
+                try await settle(window)
+                let image = snapshot(window, name: "episode-release-\(enabled)-\(mode)")
+                let labels = try text(image).map(\.candidate.string).joined(separator: " ")
+                XCTAssertTrue(labels.contains("Releases tomorrow"), labels)
+                XCTAssertEqual(labels.contains("The Hidden Room"), !enabled, labels)
+                if enabled { XCTAssertTrue(labels.contains("Episode 7"), labels) }
+                // Sample only the backdrop, above the release badge and inside the card edge.
+                let pixels = try rgbaPixels(image)
+                let width = try XCTUnwrap(image.cgImage).width
+                let row = Int(39 * image.scale) * width
+                let green = (45..<130).map { Int(pixels[(row + Int(CGFloat($0) * image.scale)) * 4 + 1]) }
+                let contrast = try XCTUnwrap(green.max()) - XCTUnwrap(green.min())
+                XCTAssertGreaterThan(contrast, 5, "The show's stripes must remain distinct, not blurred or absent")
+                XCTAssertLessThan(contrast, 25, "Upcoming artwork must be dim even with spoilers off")
+            }
+        }
+    }
+
     func testEpisodeInfoProtectionChangesTheRenderedStillAndSynopsis() async throws {
         try await checkEpisodeProtection(inHero: true)
     }
@@ -667,6 +714,110 @@ final class MobileHomeAndMultiviewPresentationTests: XCTestCase {
         }
     }
 
+    func testRequestSheetPaintsThePosterFromSeerrSeasonDetails() async throws {
+        let path = "/\(UUID()).png"
+        let poster = try XCTUnwrap(URL(string: "https://image.tmdb.org/t/p/w500\(path)"))
+        _ = try await posterArtwork(url: poster, twoTone: true)
+        let details = try JSONDecoder().decode(SeerMediaDetails.self, from: Data("""
+        {"seasons":[{"seasonNumber":1,"posterPath":"\(path)"},{"seasonNumber":2,"posterPath":"\(path)"},
+                    {"seasonNumber":3,"posterPath":null}],
+         "mediaInfo":{"seasons":[{"seasonNumber":1,"status":5}]}}
+        """.utf8))
+        let availability = SeerMapper.requestAvailability(from: details)
+        try await withWindow { window, host in
+            window.frame.size = CGSize(width: 390, height: 844)
+            host.rootView = AnyView(PlozziOSSeasonRequestSheet(
+                series: MediaItem(id: "show", title: "Test Series", kind: .series),
+                availability: availability, isRequesting: false, isRefreshing: false,
+                refreshFailed: false, actingName: nil, onRefresh: {}, onRequest: { _ in }
+            ))
+            let deadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < deadline {
+                if try posterRuns(snapshot(window), axis: .vertical, at: 44).contains(where: { $0.count > 40 }) { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+
+            let image = snapshot(window, name: "season-request-posters")
+            let labels = try text(image)
+            let cg = try XCTUnwrap(image.cgImage)
+            let bytes = try rgbaPixels(image)
+            func pixel(_ frame: CGRect, leading: CGFloat) -> (r: Int, g: Int, b: Int) {
+                let i = (Int(frame.midY * image.scale) * cg.width + Int((frame.minX - leading) * image.scale)) * 4
+                return (Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
+            }
+            let available = try textFrame("Season 1", observations: labels, size: image.size)
+            let missing = try textFrame("Season 2", observations: labels, size: image.size)
+            let noArt = try textFrame("Season 3", observations: labels, size: image.size)
+            let full = pixel(available, leading: 48)
+            let dim = pixel(missing, leading: 48)
+            XCTAssertGreaterThan(full.r - full.g, 90)
+            XCTAssertLessThan(abs(dim.r - dim.g) + abs(dim.g - dim.b), 12)
+            let white = pixel(missing, leading: 22).r
+            let background = pixel(missing, leading: 6).r
+            XCTAssertGreaterThan(white - dim.r, 10)
+            XCTAssertEqual(Double(white - background) / Double(255 - background), 0.25, accuracy: 0.03)
+            // Look for repeated dashes along the poster's straight leading edge.
+            let edgeTransitions = (53 * Int(image.scale)...62 * Int(image.scale)).map { offset in
+                let x = Int(missing.minX * image.scale) - offset
+                let centerY = Int(missing.midY * image.scale)
+                let radius = Int(12 * image.scale)
+                let ink = (centerY - radius...centerY + radius).map { y in
+                    Int(bytes[(y * cg.width + x) * 4]) > dim.r + 20
+                }
+                return zip(ink, ink.dropFirst()).filter { $0 != $1 }.count
+            }
+            XCTAssertGreaterThanOrEqual(edgeTransitions.max() ?? 0, 4)
+            XCTAssertLessThan(abs(pixel(noArt, leading: 22).r - pixel(noArt, leading: 48).r), 24)
+        }
+    }
+
+    func testMissingEpisodeUsesItsOwnDimmedStillAndHonorsSpoilerMode() async throws {
+        let still = try await posterArtwork(size: CGSize(width: 160, height: 90), twoTone: true)
+        let app = PlozziOSAppModel()
+        let original = app.settings.spoilers.settings
+        defer { app.settings.spoilers.settings = original }
+        let series = MediaItem(id: "show", title: "Test Series", kind: .series, providerIDs: ["Tmdb": "1"])
+        try await withWindow { window, host in
+            host.safeAreaRegions = []
+            window.frame.size = CGSize(width: 320, height: 240)
+            for (url, protection) in [(still as URL?, nil as SpoilerSettings.Mode?),
+                                      (still, .blur), (still, .placeholder), (nil, nil)] {
+                app.settings.spoilers.settings = .init(isEnabled: protection != nil, mode: protection ?? .blur)
+                let roster = SeasonEpisodeRoster(seriesTMDbID: 1, seasonNumber: 1, episodes: [
+                    .init(id: 1, seasonNumber: 1, episodeNumber: 1, title: "Pilot", airDate: .distantPast, stillURL: url)
+                ])
+                let row = try XCTUnwrap(SeasonEpisodeList(
+                    series: series, seasonNumber: 1, libraryEpisodes: [], roster: roster
+                ).rows.first)
+                host.rootView = AnyView(PlozziOSSeasonEpisodeRow(
+                    row: row, selectedEpisodeIDs: [], preparingEpisodeIDs: [], isBusy: false, onDownload: nil
+                ).frame(maxHeight: .infinity).background(.black).environment(app))
+                try await settle(window)
+                let image = snapshot(window)
+                let bytes = try rgbaPixels(image)
+                let width = try XCTUnwrap(image.cgImage).width
+                func rgb(_ x: Int) -> [Int] {
+                    let offset = (Int(image.size.height * image.scale / 2) * width + Int(CGFloat(x) * image.scale)) * 4
+                    return bytes[offset..<offset + 3].map(Int.init)
+                }
+                if url == nil || protection == .placeholder {
+                    XCTAssertEqual(rgb(60), [0, 0, 0], "Without displayable artwork the outline stays empty.")
+                } else {
+                    let left = rgb(20)
+                    XCTAssertEqual(left[0], left[1], accuracy: 3)
+                    XCTAssertEqual(left[1], left[2], accuracy: 3)
+                    XCTAssertEqual(rgb(65)[0], 64, accuracy: 5, "The white half should be at 25% opacity.")
+                    let boundaryContrast = rgb(42)[0] - rgb(38)[0]
+                    if protection == .blur {
+                        XCTAssertLessThan(boundaryContrast, 20, "Spoiler blur must soften the boundary.")
+                    } else {
+                        XCTAssertGreaterThan(boundaryContrast, 25, "The unprotected still should retain its detail.")
+                    }
+                }
+            }
+        }
+    }
+
     func testManageSeasonsEpisodeArtworkMatchesInlineScopeWithoutChangingSeasonCovers() async throws {
         let app = PlozziOSAppModel()
         let artwork = try XCTUnwrap(URL(string: "https://example.invalid/episode-scope-\(UUID()).png"))
@@ -698,6 +849,10 @@ final class MobileHomeAndMultiviewPresentationTests: XCTestCase {
                     providerPolicyIdentity: policy.identity
                 )
                 ArtworkSeedMemo.store(image, reference: .remote(artwork), for: key)
+                if placement == .episodeThumbnail {
+                    let inline = EpisodeArtworkSource(item: item, spoilerSettings: .default, policy: policy.forArea(.episodes))
+                    ArtworkSeedMemo.store(image, reference: .remote(artwork), for: inline.requestIdentity)
+                }
             }
         }
         let surfaces: [(name: String, view: AnyView, area: ArtworkArea)] = [
@@ -1433,7 +1588,7 @@ final class MobileHomeAndMultiviewPresentationTests: XCTestCase {
                             XCTAssertEqual(heading.height, ink.height, accuracy: 1.5)
                             XCTAssertEqual(heading.minX, inset + ink.minX, accuracy: 1.5)
                             XCTAssertEqual(CGFloat(second.lowerBound) - heading.maxY,
-                                           12 + font.lineHeight - font.ascender + ink.minY, accuracy: 3,
+                                           10 + font.lineHeight - font.ascender + ink.minY, accuracy: 3,
                                            "Visible heading clearance accounts for the actual title's descenders.")
                             XCTAssertEqual(heading.minY - CGFloat(first.upperBound),
                                            32 + font.ascender - font.capHeight, accuracy: 3)
@@ -1471,6 +1626,9 @@ final class MobileHomeAndMultiviewPresentationTests: XCTestCase {
                         host.rootView = AnyView(
                             PlozziOSHomeScrollView(heroActive: false) { EmptyView() } rows: {
                                 PlozziOSHomeMediaRail(title: Text("Featured"), items: items, style: .poster, appModel: app)
+                                    .environment(\.mediaRowRefreshStatus, .init(
+                                        isRefreshing: false, failure: nil, report: nil, onRetry: {}
+                                    ))
                                 PlozziOSHomeMediaRail(title: Text("Popular"), items: items, style: .poster, appModel: app)
                                 PlozziOSHomeSkeletonRail(title: Text("Loading"), style: .poster)
                             }
@@ -1514,8 +1672,8 @@ final class MobileHomeAndMultiviewPresentationTests: XCTestCase {
                             XCTAssertEqual(frame.minX, inset + ink.minX, accuracy: 1.5)
                         }
                         XCTAssertEqual(CGFloat(first.lowerBound) - featured.maxY,
-                                       12 + font.lineHeight - font.ascender, accuracy: 3,
-                                       "Scroll shadow clearance must not inflate the heading-to-artwork gap.")
+                                       10 + font.lineHeight - font.ascender, accuracy: 2,
+                                       "Neither the refresh target nor scroll shadow clearance should push the artwork down.")
                         XCTAssertEqual(popular.minY - CGFloat(first.upperBound),
                                        32 + font.ascender - font.capHeight, accuracy: 3,
                                        "Section spacing is measured from visible artwork, not hidden scroll padding.")
@@ -1653,6 +1811,16 @@ final class MobileHomeAndMultiviewPresentationTests: XCTestCase {
         window.layoutIfNeeded()
     }
 
+    private func waitForArtworkFallbackTitles(_ titles: [String], in window: UIWindow) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        repeat {
+            try await settle(window)
+            let labels = try text(snapshot(window)).map { $0.candidate.string }
+            if titles.allSatisfy({ title in labels.contains { $0.contains(title) } }) { return }
+        } while ContinuousClock.now < deadline
+        XCTFail("The artwork fallback did not show \(titles).")
+    }
+
     private func scrollViews(_ view: UIView) -> [UIScrollView] {
         ((view as? UIScrollView).map { [$0] } ?? []) + view.subviews.flatMap(scrollViews)
     }
@@ -1769,11 +1937,18 @@ final class MobileHomeAndMultiviewPresentationTests: XCTestCase {
         return bytes
     }
 
-    private func posterArtwork(size: CGSize = CGSize(width: 300, height: 450), striped: Bool = false) async throws -> URL {
-        let url = try XCTUnwrap(URL(string: "https://example.invalid/mobile-poster-\(UUID()).png"))
+    private func posterArtwork(
+        size: CGSize = CGSize(width: 300, height: 450), striped: Bool = false,
+        url suppliedURL: URL? = nil, twoTone: Bool = false
+    ) async throws -> URL {
+        let url = try XCTUnwrap(suppliedURL ?? URL(string: "https://example.invalid/mobile-poster-\(UUID()).png"))
         let image = UIGraphicsImageRenderer(size: size).image { context in
             UIColor(red: 0.8, green: 0.12, blue: 0.48, alpha: 1).setFill()
             context.fill(CGRect(origin: .zero, size: size))
+            if twoTone {
+                UIColor.white.setFill()
+                context.fill(CGRect(x: size.width / 2, y: 0, width: size.width / 2, height: size.height))
+            }
             if striped {
                 for x in stride(from: 0, to: Int(size.width), by: 8) {
                     (x.isMultiple(of: 16) ? UIColor.white : UIColor.black).setFill()

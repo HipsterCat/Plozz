@@ -12,6 +12,9 @@ configuration and credentials out of committed guidance.
 
 - Read the relevant code and module README before editing. Check the working
   tree and preserve unrelated or uncommitted work.
+- For Discord screenshots in issue reports or replies, use the
+  [mirrored screenshot reader](docs/discord-bridge.md#reading-mirrored-screenshots)
+  rather than relying on a previously copied CDN link.
 - For Live TV changes, consult the [IPTV history](docs/iptv-history.md) for
   historical context, not a specification.
 - Keep changes focused on the requested behavior. Reuse existing helpers,
@@ -113,6 +116,9 @@ before the required checks finish.
 Before committing issue-related work, follow the
 [commit issue-reference requirements](.github/CONTRIBUTING.md#commit-issue-references):
 the fixing commit itself must reference the issue, not a separate issue comment.
+
+Once your work is on `main`, leave no landed branch behind; see
+[branch cleanup](.github/CONTRIBUTING.md#branch-cleanup).
 
 Follow the issue and pull-request workflow in CONTRIBUTING. Explain the behavior
 changed, relevant tradeoffs, checks actually run, and remaining limitations.

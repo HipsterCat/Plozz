@@ -96,10 +96,40 @@ public struct HomeContentSource: Codable, Hashable, Sendable, Identifiable {
         return nil
     }
 
+    package var recentLibrary: (id: String, kind: MediaItemKind)? {
+        guard case let .recommendation(id, kind) = feed, id == LibraryHomeRowKind.recentlyAdded.rawValue,
+              kind == .movie || kind == .series, let libraryID else { return nil }
+        return (libraryID, kind)
+    }
+
+    package func expandsForSavedQuery(in accounts: [ResolvedAccount]) -> Bool {
+        home == .recentlyAdded || accounts.contains { matches($0) && recentInventoryLoader(for: $0.provider) != nil }
+    }
+
+    package func recentInventoryLoader(for provider: any MediaProvider) -> (@Sendable () async throws -> HomeRowInventory)? {
+        if let library = recentLibrary, let native = provider as? any HomeLibraryRecentInventoryProviding {
+            return { try await native.libraryRecentInventory(in: library.id, kind: library.kind) }
+        }
+        if case .server = feed, let libraryID,
+           let load = (provider as? any HomeGroupedRecentShelfProviding)?.completeRecentShelf(in: libraryID, feed: feed) {
+            return { try await HomeRowInventory(load()) }
+        }
+        return nil
+    }
+
     public var isAccountWideHistory: Bool {
         if home == .continueWatching { return true }
         if case let .server(section) = feed { return section.isAccountWideHistory }
         return false
+    }
+
+    package var isHistoryFeed: Bool {
+        switch feed {
+        case .home(.continueWatching): true
+        case .server(let section): section.kind.isWatchHistory
+        case .recommendation(let id, _): id == LibraryHomeRowKind.nextUp.rawValue || id == "continueWatching"
+        default: false
+        }
     }
 
     public var isValid: Bool {

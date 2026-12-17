@@ -275,7 +275,7 @@ public struct PlexAuthClient: Sendable {
                 requiresPIN: user.protected ?? false,
                 isAdmin: user.admin ?? false,
                 isRestricted: user.restricted ?? false,
-                avatarURL: user.thumb.flatMap(URL.init(string:)),
+                avatarURL: user.thumb.flatMap { URL(string: $0, relativeTo: baseURL)?.absoluteURL },
                 pinRequirementVerified: user.protected != nil
             )
         }
@@ -298,6 +298,7 @@ public struct PlexAuthClient: Sendable {
             queryItems: queryItems,
             headers: deviceProfile.headers(token: authToken)
         )
+        endpoint.redactsURLForLogging = true
         endpoint.reportsServerTrustFailures = true
         let dto = try await http.decode(PlexHomeSwitchDTO.self, from: endpoint, baseURL: baseURL)
         guard let token = dto.authToken ?? dto.authenticationToken, !token.isEmpty else {

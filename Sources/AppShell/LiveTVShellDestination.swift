@@ -55,7 +55,9 @@ struct LiveTVShellDestination: View {
 
     @Environment(ProfilesModel.self) private var profiles
     @Environment(PlaybackSettingsModel.self) private var playbackSettings: PlaybackSettingsModel?
+    @Environment(NightShiftSettingsModel.self) private var circadian: NightShiftSettingsModel?
     @Environment(LiveTVGuidePreparationModel.self) private var guidePreparation: LiveTVGuidePreparationModel?
+    @Environment(LiveTVAlternateAddressesModel.self) private var liveTVAlternateAddresses: LiveTVAlternateAddressesModel?
     @Environment(NavigationStyleSettingsModel.self) private var navigationStyle: NavigationStyleSettingsModel?
     @Environment(GlassPerformanceModel.self) private var glassPerformance: GlassPerformanceModel?
     @Environment(DisplayVeilModel.self) private var displayVeil: DisplayVeilModel?
@@ -116,7 +118,9 @@ struct LiveTVShellDestination: View {
             navigationContent
                 .environment(profiles)
                 .environment(playbackSettings)
+                .environment(circadian)
                 .environment(guidePreparation)
+                .environment(liveTVAlternateAddresses)
                 .environment(navigationStyle)
                 .environment(glassPerformance)
                 .environment(displayVeil)
@@ -141,7 +145,7 @@ struct LiveTVShellDestination: View {
     private var liveTVContent: some View {
         LiveTVCatalogStorageView(
             load: { try LiveTVCatalogStorage.cache(profileID: profileID) },
-            loading: AnyView(LiveTVLoadingSkeleton())
+            loading: AnyView(LiveTVLoadingSkeleton(nativeNavigation: usesNativeNavigation))
         ) { cache in
             LiveTVLibraryRuntimeView(profileID: profileID, profiles: profiles, accounts: accountsProviders) { library in
                 liveTVContent(cache: cache, library: library)
@@ -201,7 +205,8 @@ struct LiveTVShellDestination: View {
                             liveBufferPreference: { LivePlaybackBufferStore().load() },
                             videoUpscalingPreference: { [preferencesNamespace] in
                                 PlaybackSettingsStore(namespace: preferencesNamespace).load().videoUpscaling
-                            }
+                            },
+                            playbackPreferences: PlaybackPreferencesStore(namespace: preferencesNamespace)
                         ),
                         onCompleted: completeLibraryChannelPlayback
                     )

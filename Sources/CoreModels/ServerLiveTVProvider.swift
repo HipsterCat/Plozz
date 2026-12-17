@@ -1,5 +1,8 @@
 import Foundation
 
+/// Already validated listings for this request, not a declaration of complete or empty coverage.
+public typealias ServerLiveTVGuidePreview = @Sendable ([ServerLiveTVProgramme]) async throws -> Void
+
 /// Optional capability of an authenticated media provider. Discovery never
 /// opens a tuner; playback is a separate, explicitly owned operation.
 public protocol ServerLiveTVProviding: Sendable {
@@ -22,6 +25,9 @@ public protocol ServerLiveTVProviding: Sendable {
         from: Date,
         to: Date
     ) async throws -> [ServerLiveTVProgramme]
+    func liveTVGuide(
+        channelIDs: [String], from: Date, to: Date, onPreview: ServerLiveTVGuidePreview?
+    ) async throws -> [ServerLiveTVProgramme]
     /// Require revalidation on the next guide request, retaining usable saved listings.
     func invalidateLiveTVGuideCache() async
     /// Bring a guide that is already saved up to date when the profile's automatic update
@@ -30,13 +36,20 @@ public protocol ServerLiveTVProviding: Sendable {
     /// when there is nothing to keep up to date.
     func updateSavedLiveTVGuide() async throws -> Date?
     func openLiveTVChannel(id: String) async throws -> any LiveTVStreamLease
+    func openLiveTVReplay(id: String, start: Date, end: Date) async throws -> any LiveTVStreamLease
     /// Optional non-blocking warmup called when Live TV preloads or becomes active so providers
-    /// can pre-authenticate and warm their pooled playback HTTP connection before the first tune.
-    /// Must never open a media stream or consume a provider stream slot.
+    /// can probe backup portals, pre-authenticate, and warm their pooled playback HTTP connection
+    /// before the first tune. Must never open a media stream or consume a provider stream slot.
     func warmLiveTVConnection() async
 }
 
 public extension ServerLiveTVProviding {
+    func liveTVGuide(
+        channelIDs: [String], from: Date, to: Date, onPreview: ServerLiveTVGuidePreview?
+    ) async throws -> [ServerLiveTVProgramme] {
+        try await liveTVGuide(channelIDs: channelIDs, from: from, to: to)
+    }
+
     var usesPerChannelLiveTVGuide: Bool { false }
     func cachedLiveTVCatalog() async throws -> ServerLiveTVCatalogSnapshot? { nil }
     func completeLiveTVGuideDiscovery() async throws -> Bool? { nil }
@@ -48,6 +61,10 @@ public extension ServerLiveTVProviding {
     }
 
     func warmLiveTVConnection() async {}
+
+    func openLiveTVReplay(id: String, start: Date, end: Date) async throws -> any LiveTVStreamLease {
+        throw ServerLiveTVError.unsupportedPlaybackMode
+    }
 }
 
 /// Identifies one refresh across channel/window batches without sharing failures
@@ -142,6 +159,7 @@ public struct ServerLiveTVChannel: Hashable, Identifiable, Sendable {
     public let isRadio: Bool
     public let groups: [String]
     public let currentProgramme: ServerLiveTVProgramme?
+    public let replayAvailability: LiveTVReplayAvailability?
 
     public init(
         id: String,
@@ -150,7 +168,8 @@ public struct ServerLiveTVChannel: Hashable, Identifiable, Sendable {
         imageURL: URL? = nil,
         isRadio: Bool = false,
         groups: [String] = [],
-        currentProgramme: ServerLiveTVProgramme? = nil
+        currentProgramme: ServerLiveTVProgramme? = nil,
+        replayAvailability: LiveTVReplayAvailability? = nil
     ) {
         self.id = id
         self.name = name
@@ -159,6 +178,7 @@ public struct ServerLiveTVChannel: Hashable, Identifiable, Sendable {
         self.isRadio = isRadio
         self.groups = groups
         self.currentProgramme = currentProgramme
+        self.replayAvailability = replayAvailability
     }
 }
 

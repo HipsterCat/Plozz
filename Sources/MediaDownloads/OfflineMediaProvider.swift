@@ -4,8 +4,10 @@ import Foundation
 /// The ordinary browsing/playback contract backed exclusively by one profile's files.
 public struct OfflineMediaProvider: MediaProvider, MediaSortFieldProviding {
     public let session: UserSession
+    public let trackerWatchHistory: TrackerWatchHistory?
     public var kind: ProviderKind { session.server.provider }
     public var connectionLocality: SourceLocality { .local }
+    public var searchesOnDevice: Bool { true }
     public var sharesLibraryInventoryAcrossProfiles: Bool { false }
     private let accountID: String
     private let sourceUserID: String?
@@ -19,9 +21,11 @@ public struct OfflineMediaProvider: MediaProvider, MediaSortFieldProviding {
         account: Account, registry: DownloadedMediaRegistry,
         storage: any DownloadStorageLocating, sourceUserID: String? = nil,
         libraries: [MediaLibrary] = [],
+        trackerWatchHistory: TrackerWatchHistory? = nil,
         authorize: @escaping @Sendable () async throws -> Void
     ) {
         session = account.session(token: "")
+        self.trackerWatchHistory = trackerWatchHistory
         accountID = account.id
         self.sourceUserID = sourceUserID
         self.knownLibraries = libraries
@@ -133,7 +137,7 @@ public struct OfflineMediaProvider: MediaProvider, MediaSortFieldProviding {
             } else {
                 item.posterURL = posters[id] ?? item.seriesID.flatMap { posters[$0] } ?? item.posterURL
             }
-            catalog.items[id] = item
+            catalog.items[id] = projectingWatchHistory(item)
         }
         try await authorize()
         return catalog
@@ -221,11 +225,12 @@ public struct OfflineMediaProvider: MediaProvider, MediaSortFieldProviding {
     }
 
     public func search(query: String, limit: Int, excludingLibraries disabledLibraryIDs: [String]) async throws -> [MediaItem] {
-        try await catalog().items.values.filter {
-            $0.kind != .season && !disabledLibraryIDs.contains($0.libraryID ?? "")
-                && ($0.title.localizedStandardContains(query) || $0.parentTitle?.localizedStandardContains(query) == true)
+        let matches = try await catalog().items.values.filter {
+            $0.kind != .season && (disabledLibraryIDs.isEmpty || $0.libraryID.map { !disabledLibraryIDs.contains($0) } == true)
+                && ($0.title.localizedStandardContains(query) || $0.originalTitle?.localizedStandardContains(query) == true
+                    || $0.parentTitle?.localizedStandardContains(query) == true)
         }.sorted { MediaItemSortOrder.isOrderedBefore($0, $1, sort: .default) }
-            .prefix(max(0, limit)).map { $0 }
+        return Array(LibrarySearchQuery(query).ranked(matches).prefix(max(0, limit)))
     }
 
     public func playbackInfo(for itemID: String) async throws -> PlaybackRequest {
@@ -242,6 +247,8 @@ public struct OfflineMediaProvider: MediaProvider, MediaSortFieldProviding {
               }), let url = resolver.localPlaybackURL(for: record) else { throw AppError.notFound }
         item.selectedVersionID = record.versionID
         try await authorize()
+        if trackerWatchHistory?.enabled == true { item.runtime = record.snapshot.runtime }
+        item = projectingWatchHistory(item)
         return PlaybackRequest(
             item: item, streamURL: url, subtitleTracks: resolver.subtitleTracks(at: url),
             startPosition: item.resumePosition ?? 0, sourceMetadata: resolver.metadata(at: url),
@@ -251,6 +258,7 @@ public struct OfflineMediaProvider: MediaProvider, MediaSortFieldProviding {
 
     public func reportPlayback(_ progress: PlaybackProgress, event: PlaybackEvent) async throws {
         try await authorize()
+        guard trackerWatchHistory?.enabled != true else { return }
         try await registry.updatePlayback(
             accountID: accountID, itemID: progress.itemID,
             resumePosition: progress.positionSeconds, played: nil, clearResume: false, sourceUserID: sourceUserID

@@ -74,6 +74,32 @@ final class PlexHomeUsersModelTests: XCTestCase {
         return (model, hub, profiles)
     }
 
+    func testUpgradeWithMissingPlexViewerAsksWithoutRelinkingTheServer() throws {
+        let profileStore = ProfileStore(defaults: makeDefaults())
+        let viewer = Profile(id: "viewer", name: "Viewer")
+        let other = Profile(id: "other", name: "Other", plexHomeUserBindings: [
+            "shared": .init(homeUserID: "managed", name: "Managed", requiresPIN: true),
+            "disabled": .init(homeUserID: "managed", name: "Managed", requiresPIN: true)
+        ])
+        profileStore.saveProfiles([viewer, other])
+        profileStore.setActiveProfileID(viewer.id)
+        profileStore.setActiveAccountIDs(["shared", "ordinary"], forProfile: viewer.id)
+        let (model, hub, profiles) = try makeModel(accountIDs: ["shared", "ordinary", "disabled"], profileStore: profileStore)
+        model.ensurePlexIdentityForActiveProfile()
+        XCTAssertEqual(hub.pendingIdentityAccount?.id, "shared")
+        XCTAssertEqual(model.resolvedToken(for: "ordinary"), "admin-ordinary")
+        XCTAssertNil(model.resolvedToken(for: "shared"))
+        XCTAssertNil(model.resolvedToken(for: "disabled"))
+        XCTAssertEqual(profiles.profiles.first { $0.id == other.id }, other)
+
+        var declined = profiles.activeProfile
+        declined.declineAccountWatchlist("shared")
+        profiles.update(declined)
+        model.activeAccountsDidChange()
+        XCTAssertNil(hub.pendingIdentityAccount, "Dismissing the question must not trap the viewer in a loop.")
+        XCTAssertNil(model.resolvedToken(for: "shared"))
+    }
+
     func testLiveTVPlexHomeScopesAndUnbindingFailClosedUntilCredentialReconciliation() async throws {
         let (model, hub, profiles) = try makeModel(accountIDs: ["a"])
         hub.registry.register(.plex) { LiveTVAccountsTestProvider(session: $0.session) }
@@ -529,6 +555,41 @@ final class PlexHomeUsersModelTests: XCTestCase {
         XCTAssertEqual(model.resolvedToken(for: "a"), "admin-a")
     }
 
+    func testLegacyHomeUserReconnectsUnderNewAccountKeyWithoutDuplicatingOrUnlocking() throws {
+        let store = ProfileStore(defaults: makeDefaults())
+        let (old, hub, profiles) = try makeModel(accountIDs: ["old"], samePlexLogin: true, profileStore: store)
+        var saved = profiles.add(name: "Personal name")
+        saved.plexHomeUserAccountID = "old"
+        saved.plexHomeUserID = "child"
+        saved.plexHomeUserRequiresPIN = true
+        saved.replaceLock(with: ProfileLock.make(pin: "1234", iterations: 1))
+        profiles.update(saved)
+        old.preserveLegacyOrigins(beforeRemoving: ["old"])
+        try hub.accountStore.remove(id: "old")
+        old.forgetAccount("old")
+        let (new, _, restarted) = try makeModel(accountIDs: ["new"], samePlexLogin: true, profileStore: store)
+        let user = PlexHomeUser(id: "child", name: "New server name", requiresPIN: true)
+        new.presentUserSelection(.init(accountID: "new", serverName: "Plex", users: [user],
+                                       isFirstRun: false, applyToAccountIDs: ["new"]))
+        XCTAssertEqual(new.importOnboardingProfiles(), .existing)
+        XCTAssertEqual(new.importedOnboardingProfileID(for: user), saved.id)
+        let restored = try XCTUnwrap(restarted.profiles.first { $0.id == saved.id })
+        XCTAssertEqual(restored.name, saved.name)
+        XCTAssertEqual(restored.lock, saved.lock)
+        XCTAssertEqual(restored.homeUserBinding(forPlexAccount: "new")?.homeUserID, user.id)
+        XCTAssertFalse(restarted.isProfileUnlocked(saved.id))
+    }
+
+    func testLegacyOriginsRequireOneConfirmedOwnerAndViewer() throws {
+        let (model, _, profiles) = try makeModel(accountIDs: ["a", "b"])
+        for second in ["b", "unavailable"] {
+            let binding = PlexHomeUserBinding(homeUserID: "child", name: "Child", requiresPIN: true)
+            let original = profiles.add(name: "Child", plexHomeUserBindings: ["a": binding, second: binding])
+            model.preserveLegacyOrigins(beforeRemoving: ["a"])
+            XCTAssertEqual(profiles.profiles.first { $0.id == original.id }, original)
+        }
+    }
+
     func testPlexImportAfterCloudRosterDoesNotDuplicateImportedPeople() throws {
         let (sender, _, source) = try makeModel(accountIDs: ["a", "b"], samePlexLogin: true)
         let users = [
@@ -665,6 +726,54 @@ final class PlexHomeUsersModelTests: XCTestCase {
         }
     }
 
+    func testAddingSeveralServersWithAnEmptyRosterCannotGrantOwnerAccessToAProtectedSibling() async throws {
+        let (model, hub, profiles) = try makeModel(accountIDs: ["new", "protected"], samePlexLogin: true)
+        let viewer = profiles.activeProfileID
+        profiles.setActiveAccountIDs([], for: viewer)
+        let other = profiles.add(name: "Other", activeAccountIDs: ["protected"], plexHomeUserBindings: [
+            "protected": .init(homeUserID: "managed", name: "Managed", requiresPIN: true)
+        ])
+        hub.refreshActiveAccountSelection()
+        model.plexHomeUsersFetch = { _, _ in [] }
+        let request = model.beginOnboarding(accountIDs: ["new", "protected"], intent: .addSource)
+        do {
+            _ = try await model.prepareOnboarding(request, isFirstRun: false)
+            XCTFail("An empty roster must not grant either connection in this batch.")
+        } catch let error as AppError {
+            XCTAssertEqual(error, .unauthorized)
+        }
+        XCTAssertEqual(try profiles.confirmedSourceMembership(for: viewer), [])
+        XCTAssertEqual(try profiles.confirmedSourceMembership(for: other.id), ["protected"])
+        XCTAssertNil(model.resolvedToken(for: "protected"))
+    }
+
+    func testAddingKnownServerCannotGrantOwnerAccessWhenASavedHomeBindingChangesDuringLookup() async throws {
+        let store = ProfileStore(defaults: makeDefaults())
+        let (model, hub, profiles) = try makeModel(accountIDs: ["shared"], profileStore: store)
+        let viewer = profiles.activeProfileID
+        profiles.setActiveAccountIDs([], for: viewer)
+        let other = profiles.add(name: "Other", activeAccountIDs: ["shared"])
+        hub.refreshActiveAccountSelection()
+        model.plexHomeUsersFetch = { _, _ in
+            await MainActor.run {
+                let changed = other.settingHomeUserBinding(
+                    .init(homeUserID: "managed", name: "Managed", requiresPIN: true), forPlexAccount: "shared"
+                )
+                store.saveProfiles(profiles.profiles.map { $0.id == other.id ? changed : $0 })
+            }
+            return []
+        }
+        let request = model.beginOnboarding(accountIDs: ["shared"], intent: .addSource)
+        do {
+            _ = try await model.prepareOnboarding(request, isFirstRun: false)
+            XCTFail("An empty Home response must not override a newer household binding.")
+        } catch let error as AppError {
+            XCTAssertEqual(error, .conflict)
+        }
+        XCTAssertEqual(try profiles.confirmedSourceMembership(for: viewer), [])
+        XCTAssertNil(model.resolvedToken(for: "shared"))
+    }
+
     func testRosterFailureAndViewerRoundTripDuringLookupCannotConnectTheOwner() async throws {
         for roundTrip in [true, false] {
             let (model, hub, profiles) = try makeModel(accountIDs: ["new"])
@@ -740,6 +849,46 @@ final class PlexHomeUsersModelTests: XCTestCase {
         XCTAssertNil(model.resolvedToken(for: "new"))
         XCTAssertNil(model.discoverToken(for: "new"))
         XCTAssertEqual(model.plexPINEntryAvailability, .unavailable)
+    }
+
+    func testSharedPlexIdentityNeedsAnExplicitCurrentMatchBeforeBulkImportWrites() async throws {
+        let (model, _, profiles) = try makeModel(accountIDs: ["new"])
+        let user = PlexHomeUser(id: "shared", name: "Shared viewer", requiresPIN: true)
+        let origin = PlexHomeImportIdentity(ownerUserID: "user-new", homeUserID: user.id)
+        let first = profiles.add(name: "First", plexHomeImportIdentity: origin)
+        var locked = profiles.add(name: "Second", plexHomeImportIdentity: origin)
+        locked.replaceLock(with: ProfileLock.make(pin: "1234", iterations: 1))
+        profiles.update(locked)
+        let newUser = PlexHomeUser(id: "new-user", name: "New viewer", requiresPIN: false, isAdmin: true)
+        let initialID = profiles.activeProfileID
+        profiles.setActiveAccountIDs([], for: initialID)
+        model.plexHomeUsersFetch = { _, _ in [newUser, user] }
+        let request = model.beginOnboarding(accountIDs: ["new"])
+        guard case .choose(let selection) = try await model.prepareOnboarding(request, isFirstRun: false) else {
+            return XCTFail("Expected Plex Home import")
+        }
+        XCTAssertEqual(selection.profileChoices[user.id], [first.id: first.name, locked.id: locked.name])
+        XCTAssertTrue(model.presentPreparedUserSelection(selection))
+        let before = profiles.profiles
+        XCTAssertEqual(model.importOnboardingProfiles(), .failed)
+        XCTAssertEqual(model.importOnboardingProfiles(profileChoices: [user.id: initialID]), .failed)
+        XCTAssertEqual(profiles.profiles, before)
+        let third = profiles.add(name: "Third", plexHomeImportIdentity: origin)
+        XCTAssertEqual(model.importOnboardingProfiles(profileChoices: [user.id: locked.id]), .failed)
+        XCTAssertNil(model.importedOnboardingProfileID(for: newUser))
+        let next = model.beginOnboarding(accountIDs: ["new"])
+        guard case .choose(let refreshed) = try await model.prepareOnboarding(next, isFirstRun: false) else {
+            return XCTFail("Expected refreshed choices")
+        }
+        XCTAssertTrue(model.presentPreparedUserSelection(refreshed))
+        XCTAssertEqual(model.importOnboardingProfiles(profileChoices: [user.id: locked.id]), .added)
+        XCTAssertEqual(model.importedOnboardingProfileID(for: user), locked.id)
+        XCTAssertEqual(try profiles.confirmedSourceMembership(for: locked.id), ["new"])
+        XCTAssertEqual(try profiles.confirmedSourceMembership(for: first.id), [])
+        XCTAssertEqual(try profiles.confirmedSourceMembership(for: third.id), [])
+        XCTAssertEqual(profiles.activeProfileID, initialID)
+        XCTAssertFalse(profiles.isProfileUnlocked(locked.id))
+        XCTAssertNil(model.resolvedToken(for: "new"))
     }
 
     func testOpenScopeChoiceDoesNotOverwriteAnotherConnectionOrStaleProfileRoster() async throws {

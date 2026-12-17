@@ -6,6 +6,7 @@ import FeaturePlayback
 import AVKit
 import SwiftUI
 import PlozzCoreUI
+import UIKit
 
 private enum PlozziOSPlayerSheet: String, Identifiable {
     case speed
@@ -36,7 +37,7 @@ struct PlozziOSPlayerControlsOverlay: View {
     let onShowVersions: () -> Void
     let onClose: () -> Void
 
-    @State private var controlsVisible = true
+    @State private var controlsVisible: Bool
     @State private var scrubPreviewCoordinator: ScrubPreviewCoordinator?
     @State private var presentedSheet: PlozziOSPlayerSheet?
     @State private var menuPresentation = PlayerMenuPresentation()
@@ -77,27 +78,32 @@ struct PlozziOSPlayerControlsOverlay: View {
         self.versionsPresented = versionsPresented
         self.onShowVersions = onShowVersions
         self.onClose = onClose
-        // Disc navigation can temporarily clear its overlay between scenes.
-        // Recreating the transport must not reveal it without a user interaction.
-        _controlsVisible = State(initialValue: !viewModel.isDiscMenuPlayback)
+        // A paused or scrubbing handoff is already interactive. Fresh playback
+        // must not mount the transport even for a single frame.
+        _controlsVisible = State(initialValue: !viewModel.isDiscMenuPlayback
+            && (viewModel.controls.intendsPause || viewModel.controls.isScrubbing
+                || viewModel.controls.controlsVisible || PlozziOSScreenshotSeed.holdsPlayerControls))
     }
 
     private var isScrubbing: Bool { viewModel.controls.isScrubbing }
-    private var nativeMenuPresented: Bool { menuPresentation.isBusy || viewModel.showsDiscVideos }
+    private var nativeMenuPresented: Bool {
+        menuPresentation.isBusy || viewModel.showsDiscVideos || viewModel.cinemaSession?.isInteracting == true
+    }
     private var menuSourceID: [String?] {
         let item = viewModel.currentPlaybackItem
         return [item?.sourceAccountID, item?.id, item?.selectedVersionID]
     }
     private var scrubSeconds: TimeInterval { viewModel.controls.scrubSeconds }
 
-    var body: some View {
+    private var controlsLayer: some View {
         ZStack {
             PlayerTouchGestureSurface(
                 state: touchGestures,
                 shortcutsEnabled: touchShortcutsEnabled,
                 levelsEnabled: keyboardShortcutsEnabled && viewModel.volumeBrightnessGesturesEnabled,
                 isActive: !isPlayingElsewhere && scenePhase == .active,
-                canSeek: viewModel.controls.duration.isFinite && viewModel.controls.duration > 0,
+                hidesPointer: acceptsPointerInput && !controlsVisible,
+                canSeek: canSeekOnTimeline,
                 canBoost: !viewModel.controls.intendsPause
                     && viewModel.controls.engineCapabilities.contains(.playbackSpeed),
                 canZoom: viewModel.controls.engineCapabilities.contains(.videoZoom),
@@ -110,6 +116,9 @@ struct PlozziOSPlayerControlsOverlay: View {
                 },
                 onGestureStarted: beginTouchInteraction
             )
+            .accessibilityRepresentation {
+                if !controlsVisible { Button("Show controls", action: backgroundTapped) }
+            }
             .ignoresSafeArea()
 
             if isPlayingElsewhere {
@@ -148,6 +157,10 @@ struct PlozziOSPlayerControlsOverlay: View {
                         .playerCameraSafeRow()
                     }
                     Spacer(minLength: 0)
+                    if showsUpNext && showsSegmentSkip {
+                        segmentSkipButton.frame(maxWidth: .infinity, alignment: .trailing)
+                            .padding(.bottom, 8)
+                    }
                     PlozziOSPlayerTransport(
                         viewModel: viewModel,
                         showsTransport: controlsVisible || touchGestures.skip != nil,
@@ -156,10 +169,11 @@ struct PlozziOSPlayerControlsOverlay: View {
                         timelineOnly: !controlsVisible || isScrubbing,
                         displayedSeconds: isScrubbing
                             ? scrubSeconds
-                            : (touchGestures.skip?.target ?? viewModel.controls.currentSeconds),
+                            : (touchGestures.skip?.target ?? viewModel.controls.timelineSeconds),
                         isScrubbing: isScrubbing,
                         scrubPreviewImage: scrubPreviewCoordinator?.image,
-                        showsScrubPreview: scrubPreviewCoordinator?.isAvailable == true,
+                        showsScrubPreview: scrubPreviewCoordinator?.isAvailable == true
+                            && viewModel.controls.currentClipTime(at: scrubSeconds) != nil,
                         pictureInPictureAvailable: pictureInPicture.isAvailable,
                         onTogglePictureInPicture: {
                             pictureInPicture.toggle()
@@ -167,7 +181,11 @@ struct PlozziOSPlayerControlsOverlay: View {
                         },
                         onScrubChanged: { value in
                             viewModel.controls.scrubSeconds = value
-                            scrubPreviewCoordinator?.update(for: value)
+                            if let local = viewModel.controls.currentClipTime(at: value) {
+                                scrubPreviewCoordinator?.update(for: local)
+                            } else {
+                                scrubPreviewCoordinator?.clear()
+                            }
                             noteInteraction()
                         },
                         onScrubEditingChanged: { editing in
@@ -175,11 +193,11 @@ struct PlozziOSPlayerControlsOverlay: View {
                             viewModel.controls.isScrubbing = editing
                             if editing {
                                 controlsVisible = true
-                                viewModel.controls.scrubSeconds = viewModel.controls.currentSeconds
+                                viewModel.controls.scrubSeconds = viewModel.controls.timelineSeekOrigin
                                 cancelTouchInteraction()
                                 cancelAutoHide()
                             } else {
-                                viewModel.requestSeek(to: scrubSeconds)
+                                seekOnTimeline(to: scrubSeconds)
                                 scrubPreviewCoordinator?.clear()
                                 scheduleAutoHide()
                             }
@@ -196,18 +214,20 @@ struct PlozziOSPlayerControlsOverlay: View {
                         },
                         supportsVideoZoom: !isPlayingElsewhere
                             && viewModel.controls.engineCapabilities.contains(.videoZoom),
-                        hasVersions: hasVersions,
+                        hasVersions: hasVersions && viewModel.cinemaSession == nil,
                         menuPresentation: menuPresentation,
                         isCardOpen: $isCardOpen,
                         onInteraction: noteInteraction,
                         availableSize: availableSize
                     )
+                    .disabled(viewModel.cinemaSession?.isInteracting == true)
                 }
                 .modifier(PlayerTouchChromePadding(clearsCameraByRow: true))
             }
 
             if controlsVisible && !isScrubbing && !isCardOpen && !showsUpNext {
                 primaryPlaybackControls(compact: PlayerTouchLayout.usesCompactTransport(in: availableSize))
+                    .disabled(viewModel.cinemaSession?.isInteracting == true)
                     .reportSubtitleControlsFrame(in: viewModel.controls.subtitleLayout, region: .centerTransport)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -216,34 +236,16 @@ struct PlozziOSPlayerControlsOverlay: View {
                 PlayerTouchGestureFeedbackView(state: touchGestures)
             }
 
-            if viewModel.controls.skipButtonVisible, !touchGestures.isActive, !isScrubbing {
-                Button {
-                    let canSkip = viewModel.controls.activeSkipSegment != nil
-                    viewModel.skipActiveSegment()
-                    if canSkip { TouchFeedback.shared.emit(.impact) }
-                    noteInteraction()
-                } label: {
-                    Text(skipTitle)
-                        .font(.headline)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
-                        .background(
-                            GeometryReader { proxy in
-                                Color.clear.preference(
-                                    key: SkipButtonFramePreference.self,
-                                    value: proxy.frame(in: .named(playerTouchSurfaceSpace))
-                                )
-                            }
-                        )
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.white)
-                .foregroundStyle(.black)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .padding(24)
+            if !showsUpNext && showsSegmentSkip {
+                segmentSkipButton
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(24)
             }
 
         }
+        // Opening a panel must never enlarge the viewport shared with the video.
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .ignoresSafeArea()
         .coordinateSpace(name: playerTouchSurfaceSpace)
         .onPreferenceChange(SkipButtonFramePreference.self) { skipButtonFrame = $0 }
         .onGeometryChange(for: CGSize.self) {
@@ -252,6 +254,19 @@ struct PlozziOSPlayerControlsOverlay: View {
             availableSize = $0
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: controlsVisible)
+    }
+
+    private var pointerControls: some View {
+        controlsLayer
+        .onContinuousHover { phase in
+            guard case .active = phase, acceptsPointerInput else { return }
+            noteInteraction()
+        }
+        .onChange(of: touchGestures.isActive) { _, active in
+            if !active, controlsVisible, acceptsPointerInput {
+                scheduleAutoHide()
+            }
+        }
         .onChange(of: controlsVisible) { _, visible in
             if !visible { viewModel.controls.timelineClock.isEnabled = false }
         }
@@ -260,13 +275,17 @@ struct PlozziOSPlayerControlsOverlay: View {
             menuPresentation.reset()
             presentedSheet = nil
         }
-        .onChange(of: menuPresentation.isBusy) { _, busy in
+        .onChange(of: nativeMenuPresented) { _, busy in
             if busy { cancelAutoHide() } else { scheduleAutoHide() }
         }
         .task(id: menuPresentation.destination) { presentMenuDestination() }
-        .onAppear { scheduleAutoHide() }
+        .onAppear {
+            if controlsVisible { scheduleAutoHide(after: .initialPresentation) }
+        }
         .onAppear { configureScrubPreview() }
         .onAppear { attachPictureInPicture() }
+        .onAppear { updateAutomaticPictureInPicture() }
+        .onChange(of: automaticPictureInPictureEligible) { updateAutomaticPictureInPicture() }
         // The presenting layer does not exist until the native path has loaded,
         // and an engine hand-off can replace it mid-session, so re-read it
         // whenever playback becomes ready rather than once at appear.
@@ -277,13 +296,20 @@ struct PlozziOSPlayerControlsOverlay: View {
                 presentedSheet = nil
             }
         }
+    }
+
+    private var interactiveControls: some View {
+        pointerControls
         // No AirPlay equivalent yet, and not for want of trying: the engine
         // declares its native subtitle renditions in the master playlist, but the
         // wireless AirPlay path serves the media playlist so AVPlayer will not
         // reject a DV/HDR master on an SDR receiver. A media playlist carries no
         // EXT-X-MEDIA tags, so there is no legible track to select and the call
         // changes nothing. Tracked upstream as AetherEngine#227.
-        .onDisappear { pictureInPicture.detach() }
+        .onDisappear {
+            pictureInPicture.allowsAutomaticStart = false
+            pictureInPicture.detach()
+        }
         .onDisappear {
             menuPresentation.reset()
             keyboardActions.clear()
@@ -308,7 +334,7 @@ struct PlozziOSPlayerControlsOverlay: View {
             if !enabled { cancelTouchInteraction() }
         }
         .onChange(of: keyboardShortcutsEnabled, initial: true) { _, _ in updateKeyboardActions() }
-        .onChange(of: canSeekWithKeyboard) { _, _ in updateKeyboardActions() }
+        .onChange(of: canSeekOnTimeline) { _, _ in updateKeyboardActions() }
         .onChange(of: viewModel.temporarySpeedBoostRate) { _, rate in
             touchGestures.showBoost(rate: rate)
         }
@@ -320,9 +346,9 @@ struct PlozziOSPlayerControlsOverlay: View {
                 cancelTouchInteraction()
                 controlsVisible = true
             }
-            scheduleAutoHide()
+            scheduleAutoHide(after: .playPause)
         }
-        .onChange(of: allowsAutoHide) { scheduleAutoHide() }
+        .onChange(of: allowsAutoHide) { scheduleAutoHide(after: .playPause) }
         .onChange(of: viewModel.controls.diagnosticsEnabled) { _, enabled in
             if enabled { cancelAutoHide() } else { scheduleAutoHide() }
         }
@@ -332,7 +358,11 @@ struct PlozziOSPlayerControlsOverlay: View {
         .onChange(of: viewModel.showsDiscVideos) { _, presented in
             if presented { cancelAutoHide() } else { noteInteraction() }
         }
-        .plozzSheet(item: $presentedSheet, onDismiss: scheduleAutoHide) { sheet in
+    }
+
+    var body: some View {
+        interactiveControls
+        .plozzSheet(item: $presentedSheet, onDismiss: { scheduleAutoHide() }) { sheet in
             switch sheet {
             case .speed:
                 PlozziOSPlaybackSpeedSheet(viewModel: viewModel)
@@ -374,6 +404,9 @@ struct PlozziOSPlayerControlsOverlay: View {
         case .zoom: presentedSheet = .zoom
         case .quality: presentedSheet = .quality
         case .versions: onShowVersions()
+        case .cinemaRequest:
+            guard let session = viewModel.cinemaSession, session.player === viewModel else { return }
+            session.actions?.beginRequest()
         case .discMenu: viewModel.videoEngine.discMenu?.openMenu()
         case .discVideos: viewModel.showsDiscVideos = true
         case .playVideo: viewModel.playVideoWithoutMenus()
@@ -398,7 +431,7 @@ struct PlozziOSPlayerControlsOverlay: View {
                 )
             }
             .buttonStyle(PlayerGlassCircleButtonStyle(diameter: compact ? 44 : PlayerTouchLayout.skipDiameter))
-            .accessibilityLabel("Skip backward")
+            .accessibilityLabel("Jump back")
 
             Button {
                 viewModel.togglePlayPause()
@@ -420,13 +453,36 @@ struct PlozziOSPlayerControlsOverlay: View {
                 )
             }
             .buttonStyle(PlayerGlassCircleButtonStyle(diameter: compact ? 44 : PlayerTouchLayout.skipDiameter))
-            .accessibilityLabel("Skip forward")
+            .accessibilityLabel("Jump forward")
         }
         .shadow(color: .black.opacity(0.4), radius: 8, y: 2)
     }
 
-    private var skipTitle: LocalizedStringResource {
-        viewModel.controls.activeSkipSegment?.kind.skipActionLabel ?? "Skip"
+    private var showsSegmentSkip: Bool {
+        viewModel.controls.skipButtonVisible && !touchGestures.isActive && !isScrubbing
+    }
+
+    private var segmentSkipButton: some View {
+        Button {
+            let canSkip = viewModel.controls.activeSkipSegment != nil
+            viewModel.skipActiveSegment()
+            if canSkip { TouchFeedback.shared.emit(.impact) }
+            noteInteraction()
+        } label: {
+            Text(viewModel.controls.activeSkipSegment?.kind.skipActionLabel ?? "Skip")
+                .font(.headline)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: SkipButtonFramePreference.self,
+                                               value: proxy.frame(in: .named(playerTouchSurfaceSpace)))
+                    }
+                }
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.white)
+        .foregroundStyle(.black)
     }
 
     private var showsUpNext: Bool {
@@ -452,17 +508,23 @@ struct PlozziOSPlayerControlsOverlay: View {
             && scenePhase == .active
     }
 
+    private var acceptsPointerInput: Bool {
+        ProcessInfo.processInfo.isiOSAppOnMac && touchShortcutsEnabled
+            && !viewModel.showsDiscVideos && !viewModel.controls.diagnosticsEnabled
+    }
+
     private var touchShortcutsEnabled: Bool {
         keyboardShortcutsEnabled && !viewModel.controls.upNextCard.isPresenting
     }
 
-    private var canSeekWithKeyboard: Bool {
-        viewModel.controls.duration.isFinite && viewModel.controls.duration > 0
+    private var canSeekOnTimeline: Bool {
+        let duration = viewModel.controls.timelineDuration
+        return duration.isFinite && duration > 0
     }
 
     private func updateKeyboardActions() {
         keyboardActions.isEnabled = keyboardShortcutsEnabled
-        keyboardActions.canSeek = canSeekWithKeyboard
+        keyboardActions.canSeek = canSeekOnTimeline
         keyboardActions.skip = keyboardSkip
         keyboardActions.playPause = {
             guard keyboardShortcutsEnabled else { return }
@@ -501,18 +563,18 @@ struct PlozziOSPlayerControlsOverlay: View {
 
     @discardableResult
     private func skipWithFeedback(_ direction: PlayerTouchSkipDirection, origin: String) -> Bool {
-        let duration = viewModel.controls.duration
+        let duration = viewModel.controls.timelineDuration
         guard duration.isFinite, duration > 0 else { return false }
         let interval = direction == .forward
             ? viewModel.controls.skipGesture.forwardInterval.seconds
             : -viewModel.controls.skipGesture.backwardInterval.seconds
         guard let target = touchGestures.seek(
             by: interval,
-            from: viewModel.controls.pendingSeekTarget ?? viewModel.controls.currentSeconds,
-            within: 0...max(0, duration - 1)
+            from: viewModel.controls.timelineSeekOrigin,
+            within: 0...(viewModel.cinemaSession == nil ? max(0, duration - 1) : duration)
         ) else { return false }
         beginTouchInteraction()
-        viewModel.requestSeek(to: target, origin: origin)
+        seekOnTimeline(to: target, origin: origin)
         return true
     }
 
@@ -533,16 +595,20 @@ struct PlozziOSPlayerControlsOverlay: View {
     }
 
     private func seek(by interval: TimeInterval) {
-        guard viewModel.controls.duration.isFinite, viewModel.controls.duration > 0 else { return }
-        let start = viewModel.controls.pendingSeekTarget ?? viewModel.controls.currentSeconds
+        guard canSeekOnTimeline else { return }
+        let start = viewModel.controls.timelineSeekOrigin
         let target = min(
             max(start + interval, 0),
-            viewModel.controls.duration
+            viewModel.controls.timelineDuration
         )
         guard target != start else { return }
-        viewModel.requestSeek(to: target)
+        seekOnTimeline(to: target)
         TouchFeedback.shared.emit(.impact)
         noteInteraction()
+    }
+
+    private func seekOnTimeline(to target: TimeInterval, origin: String = "transport") {
+        viewModel.controls.seekOnTimeline(to: target) { viewModel.requestSeek(to: $0, origin: origin) }
     }
 
     /// Re-arms or suspends auto-hide when the card opens or closes.
@@ -559,21 +625,17 @@ struct PlozziOSPlayerControlsOverlay: View {
         scheduleAutoHide()
     }
 
-    private func scheduleAutoHide() {
+    private func scheduleAutoHide(after trigger: PlaybackControlsDelay.Trigger = .interaction) {
         cancelAutoHide()
         #if DEBUG
-        // A file-driven capture run supplies no touch to reveal the transport, and
-        // it fades a few seconds after playback starts — so a shot that waits for
-        // the scene to settle catches bare video with no chrome. When the capture
-        // rig asks, auto-hide is suspended and the bar the run set up stays up to
-        // be photographed. Inert in any run the rig did not seed.
+        // File-driven captures have no touch input to keep the transport open.
         if PlozziOSScreenshotSeed.holdsPlayerControls { return }
         #endif
         // An open Info / Cast card counts as being in use, like an open sheet.
         // Reading a synopsis or scrolling a cast row involves long stretches
         // with no taps, and the timer cannot tell that from abandonment — so it
         // took the card away mid-read. It resumes when the card closes.
-        guard allowsAutoHide, !viewModel.showsDiscVideos,
+        guard controlsVisible, allowsAutoHide, !viewModel.showsDiscVideos,
               presentedSheet == nil,
               !versionsPresented,
               !nativeMenuPresented,
@@ -591,8 +653,8 @@ struct PlozziOSPlayerControlsOverlay: View {
         // without tapping first.
         guard !isPlayingElsewhere else { return }
         autoHideTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(PlaybackControlsInactivity.defaultGrace))
-            guard !Task.isCancelled else { return }
+            try? await Task.sleep(for: .seconds(PlaybackControlsDelay.seconds(after: trigger)))
+            guard !Task.isCancelled, !nativeMenuPresented else { return }
             controlsVisible = false
         }
     }
@@ -607,9 +669,33 @@ struct PlozziOSPlayerControlsOverlay: View {
         pictureInPicture.isActive || viewModel.externalPlaybackRouteName != nil
     }
 
+    /// Leaving the app moves the video into a PiP window only while it is
+    /// actually playing inline: not paused, not on a disc menu, and only when the
+    /// user has not switched it off. Audio-only playback never reaches this
+    /// player, and a software-decoded source has no PiP controller to start.
+    private var automaticPictureInPictureEligible: Bool {
+        let enabled = playbackSettings?.settings.automaticPictureInPicture
+            ?? PlaybackSettings.default.automaticPictureInPicture
+        return enabled && viewModel.phase == .ready && !viewModel.controls.intendsPause
+            && !viewModel.isDiscMenuPlayback
+    }
+
+    private func updateAutomaticPictureInPicture() {
+        pictureInPicture.allowsAutomaticStart = automaticPictureInPictureEligible
+    }
+
     private func attachPictureInPicture() {
         guard let engine = viewModel.pictureInPictureEngine else { return }
         pictureInPicture.attach(engine: engine)
+        viewModel.automaticPiP.readiness = { [weak pictureInPicture] in
+            pictureInPicture?.automaticStartReadiness ?? .disabled
+        }
+        pictureInPicture.onContinuationChanged = { [weak viewModel] continuing in
+            viewModel?.externalPlaybackChanged(
+                continuing: continuing,
+                whileAppInBackground: UIApplication.shared.applicationState == .background
+            )
+        }
         pictureInPicture.onRestoreUI = { @MainActor in
             // Nothing to rebuild today: the player stays mounted behind the PiP
             // window. The handler still has to run so AVKit completes the
@@ -797,36 +883,25 @@ struct PlozziOSPlayerTransport<PlaybackControls: View>: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 16) {
             if showsUpNext, let info = viewModel.controls.upNextCard.info {
-                Group {
-                    if showsTransport && !timelineOnly {
-                        playbackControls
-                    } else {
-                        playbackControls.hidden()
-                    }
+                if showsTransport && !timelineOnly {
+                    playbackControls
+                        .reportSubtitleControlsFrame(in: viewModel.controls.subtitleLayout, region: .transport)
+                        .frame(maxWidth: .infinity)
                 }
-                .reportSubtitleControlsFrame(
-                    in: viewModel.controls.subtitleLayout, region: .transport,
-                    isVisible: showsTransport && !timelineOnly
-                )
-                .frame(maxWidth: .infinity)
 
                 PlozziOSUpNextCard(
                     info: info,
                     artworkPolicy: viewModel.controls.artworkPolicy,
-                    countdownRemaining: viewModel.controls.upNextCard.advanceAtSeconds.map {
-                        max($0 - viewModel.controls.currentSeconds, 0)
-                    },
-                    countdownDuration: viewModel.controls.automaticUpNextDelay,
-                    onPlay: { viewModel.playEpisode(info.episode) },
+                    onPlay: { viewModel.selectUpNextCard() },
                     onDismiss: { viewModel.dismissUpNextCard() }
                 )
                 .reportSubtitleControlsFrame(in: viewModel.controls.subtitleLayout, region: .card)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .playerUpNextCorner(resting: !showsTransport)
             }
 
             if showsTransport {
                 transportControls
-            } else {
-                transportControls.hidden()
             }
         }
         .frame(maxWidth: .infinity, alignment: .bottom)
@@ -840,13 +915,19 @@ struct PlozziOSPlayerTransport<PlaybackControls: View>: View {
                 // name, so it belongs above the thing it qualifies. This had the
                 // two the other way round.
                 VStack(alignment: .leading, spacing: 1) {
-                    if !viewModel.controls.subtitle.isEmpty, !PlayerTouchLayout.usesCompactTitle(in: availableSize) {
+                    if let session = viewModel.cinemaSession, !PlayerTouchLayout.usesCompactTitle(in: availableSize) {
+                        Text(session.transportCaption)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .lineLimit(1)
+                            .accessibilityIdentifier("player-cinema-position")
+                    } else if !viewModel.controls.subtitle.isEmpty, !PlayerTouchLayout.usesCompactTitle(in: availableSize) {
                         Text(viewModel.controls.subtitle)
                             .font(.subheadline)
                             .foregroundStyle(.white.opacity(0.85))
                             .lineLimit(1)
                     }
-                    Text(viewModel.controls.title)
+                    title
                         .font(PlayerTouchLayout.usesCompactTitle(in: availableSize) ? .headline : .title3.weight(.semibold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
@@ -919,6 +1000,15 @@ struct PlozziOSPlayerTransport<PlaybackControls: View>: View {
         )
     }
 
+    @ViewBuilder private var title: some View {
+        if let session = viewModel.cinemaSession, PlayerTouchLayout.usesCompactTitle(in: availableSize) {
+            (Text(session.transportCaption) + Text(verbatim: " · ") + Text(verbatim: viewModel.controls.title))
+                .accessibilityIdentifier("player-cinema-position")
+        } else {
+            Text(viewModel.controls.title)
+        }
+    }
+
     /// One named-options menu leaves the title room in portrait.
     @ViewBuilder
     private var trackControls: some View {
@@ -949,15 +1039,19 @@ struct PlozziOSPlayerTransport<PlaybackControls: View>: View {
 
     private func menuActions(for item: MediaItem?) -> PlayerMoreMenuActions {
         var actions = PlayerMoreMenuActions()
+        let cinema = viewModel.cinemaSession?.actions
+        actions.cinema = cinema
         actions.isCurrent = {
-            viewModel.currentPlaybackItem?.id == item?.id
+            viewModel.cinemaSession?.actions === cinema
+                && (viewModel.cinemaSession == nil || viewModel.cinemaSession?.player === viewModel)
+                && viewModel.currentPlaybackItem?.id == item?.id
                 && viewModel.currentPlaybackItem?.sourceAccountID == item?.sourceAccountID
                 && viewModel.currentPlaybackItem?.selectedVersionID == item?.selectedVersionID
         }
         actions.selectAudio = { viewModel.selectAudioOption(id: $0); onInteraction() }
         actions.selectSubtitle = { viewModel.selectSubtitleOption(id: $0); onInteraction() }
         actions.setDialogueEnhancement = { viewModel.setDialogEnhanceEnabled($0); onInteraction() }
-        actions.setVolumeBoost = { viewModel.setVolumeBoost($0); onInteraction() }
+        actions.setVolumeBoost = { viewModel.setVolumeBoost($0, replacingSpatialAudio: $1); onInteraction() }
         actions.setSpeed = { viewModel.setPlaybackSpeed($0); onInteraction() }
         actions.setQuality = { quality in
             guard viewModel.streamingQualityAvailable, var options = viewModel.streamingOptions,
@@ -984,7 +1078,7 @@ struct PlozziOSPlayerTimeline: View {
     var body: some View {
         PlayerClockTimeline(model: model, enabled: model.timelineClock.isEnabled) { clock in
             let visibleClock = isScrubbing ? nil : clock
-            let durationTime = playbackTime(model.duration)
+            let durationTime = playbackTime(model.timelineDuration)
             HStack(spacing: 4) {
                 timeButton(
                     Text(verbatim: visibleClock?.current ?? playbackTime(displayedSeconds)),
@@ -994,15 +1088,16 @@ struct PlozziOSPlayerTimeline: View {
                     identifier: "player-timeline-current-time", alignment: .leading
                 )
                 PlayerTouchScrubBar(
-                    currentSeconds: displayedSeconds, duration: model.duration,
+                    currentSeconds: displayedSeconds, duration: model.timelineDuration,
                     bufferedFraction: model.bufferedFraction, segments: model.skipSegments.segments,
+                    clipDurations: model.timelineClipDurations,
                     onScrub: onScrubChanged, onScrubbingChanged: onScrubEditingChanged
                 )
                 .accessibilityLabel("Playback position")
                 .accessibilityIdentifier("player-timeline-scrubber")
                 timeButton(
                     visibleClock.map { $0.end.map { Text($0) } ?? Text(verbatim: "--:--") }
-                        ?? Text(verbatim: "-\(playbackTime(max(model.duration - displayedSeconds, 0)))"),
+                        ?? Text(verbatim: "-\(playbackTime(max(model.timelineDuration - displayedSeconds, 0)))"),
                     layoutText: Text(verbatim: "-\(durationTime)"),
                     samples: (clock?.endWidthSamples ?? []).map { Text($0) },
                     label: visibleClock != nil ? "Estimated end time" : "Remaining time",
@@ -1050,7 +1145,7 @@ struct PlozziOSPlayerTimeline: View {
 
     func playbackTime(_ seconds: TimeInterval) -> String {
         let rounded = seconds.rounded()
-        let duration = model.duration.rounded()
+        let duration = model.timelineDuration.rounded()
         guard seconds.isFinite, seconds >= 0, rounded < Double(Int.max),
               duration.isFinite, duration >= 0, duration < Double(Int.max) else { return "--:--" }
         let total = Int(rounded)
@@ -1458,8 +1553,6 @@ private struct PlozziOSAudioSyncSheet: View {
 private struct PlozziOSUpNextCard: View {
     let info: UpNextInfo
     let artworkPolicy: ArtworkPresentationPolicy
-    let countdownRemaining: TimeInterval?
-    let countdownDuration: TimeInterval
     let onPlay: () -> Void
     let onDismiss: () -> Void
     @Environment(\.plozzMetrics) private var metrics
@@ -1491,10 +1584,6 @@ private struct PlozziOSUpNextCard: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if let countdownRemaining, countdownRemaining > 0.05 {
-                        countdown(remaining: countdownRemaining)
-                    }
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .padding([.leading, .vertical], metrics.cardInset)
@@ -1520,18 +1609,11 @@ private struct PlozziOSUpNextCard: View {
     }
 
     private var thumbnail: some View {
-        let source = EpisodeArtworkSource(
-            item: info.episode, spoilerSettings: info.spoilerSettings, policy: artworkPolicy
-        )
-        return Color.clear
+        Color.clear
             .frame(width: artworkHeight * 16 / 9)
             .frame(minHeight: artworkHeight, maxHeight: .infinity)
             .overlay {
-                FallbackAsyncImage(
-                    references: source.references, variant: .landscapeCard,
-                    artworkPolicy: source.policy,
-                    asyncFallbackURL: source.fallbackURL, pinIdentity: source.pinIdentity
-                ) {
+                info.thumbnail(policy: artworkPolicy) {
                     ZStack {
                         Rectangle().fill(Color.primary.opacity(0.08))
                         Image(systemName: "play.rectangle.fill")
@@ -1543,20 +1625,6 @@ private struct PlozziOSUpNextCard: View {
             .blur(radius: info.blurThumbnail ? 18 : 0)
             .clipShape(RoundedRectangle(cornerRadius: metrics.landscapeArtworkCornerRadius))
             .accessibilityHidden(true)
-    }
-
-    private func countdown(remaining: TimeInterval) -> some View {
-        ZStack {
-            Circle()
-                .stroke(Color.primary.opacity(0.25), lineWidth: 3)
-            Circle()
-                .trim(from: 0, to: min(max(remaining / max(countdownDuration, 1), 0), 1))
-                .stroke(Color.primary, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-            Text(Int(ceil(remaining)), format: .number)
-                .font(.caption.monospacedDigit().bold())
-        }
-        .frame(width: 32, height: 32)
     }
 }
 #endif

@@ -9,6 +9,9 @@ It participates alongside the other
 - `PlexProvider` — the `MediaProvider` conformer (libraries / hubs,
   continue-watching, latest, seasons/episodes, search, watched state,
   playback info / direct-play / transcode, progress reporting).
+  Tag browsing checks freeform `Tag` entries on paged section listings
+  without stream enrichment. `Label` and `Genre` are separate metadata;
+  sections that omit `Tag` cannot supply tag matches.
 - `PlexClient` — low-level Plex API wrapper built on the shared
   `CoreNetworking.HTTPClient`. Centralises Plex's quirky required headers
   (`X-Plex-Token`, `X-Plex-Client-Identifier`, product/version, …).
@@ -17,7 +20,9 @@ It participates alongside the other
   a Plozz profile map onto a Plex Home user (with optional PIN gate).
 - `PlexConnectionResolver` + `PlexConnectionSelector` — pick the best
   reachable server connection from `plex.tv` (LAN vs WAN vs relayed),
-  prioritising local & direct over relayed.
+  prioritising local & direct over relayed. On a confirmed cellular-only iOS
+  path, the resolver tries remote addresses, then unknown hosts, then LAN
+  addresses. Mixed, VPN, and unknown paths keep LAN-first ordering.
 - `PlexDeviceProfile` — the client identity sent to Plex.tv and media servers.
   Defaults report the runtime device family, friendly device name, OS version,
   and app bundle version on both platforms. The per-install client identifier
@@ -25,6 +30,24 @@ It participates alongside the other
 - `PlexDTOs` — Plex JSON shapes, mapped into `CoreModels` at the seam.
 
 ## Invariants
+
+- Search uses local PMS movie, show and episode hubs, including show directories.
+  When those hubs are unavailable it uses the native mixed search page. A
+  sparse hub response with missing or competing titles can recover movies and
+  shows from a single bounded `/library/all` title page. Candidates must match
+  the title or original title at a word boundary from the start; a title-page
+  duplicate keeps its richer native hub record. Crowded and legacy sources
+  use separate type-specific title pages. All
+  lanes enforce explicit section exclusions before the shared ranker cuts the
+  candidate page; a mixed result without section provenance is not eligible
+  under exclusions.
+  A title can return cast names without tag IDs. They remain display credits;
+  only role tags that can open a native filmography become Search person rows.
+
+- When the index has no verified copy, Discover checks the active Plex
+  viewer's library in batches of titles. A title hit only identifies a candidate
+  rating key: the live local record must still match the catalog ID, media kind
+  and library visibility before the binoculars disappear or Available now includes it.
 
 - On-demand episode subtitle search keeps Plex's item-specific ranking, excluding
   release names that identify another series or episode. When that leaves no
@@ -77,6 +100,18 @@ It participates alongside the other
   Home-user token, never the server-scoped token, and rechecks identity after
   the cloud response before publishing an empty inventory.
 
+## Studio search
+
+The local server advertises `studio` as a string filter. Search the section's
+`/studio` facet with `type=1` and its **begins with** operator (query item
+`studio<`); `studio*` is not a supported filter. Use the facet's literal
+`title`, not its encoded `key`, with the **is** operator (`studio=` as the
+query item name) on the section's `/all` endpoint. A suggestion requires an
+actual movie from the signed-in user's server session with that exact credit
+and section. Both routes use `X-Plex-Container-Start` and
+`X-Plex-Container-Size` headers. A mismatched movie is never displayed or
+counted toward further pages.
+
 ## Related card batches
 
 Related card reads support `LibraryItemBatchProviding` through the server's
@@ -84,6 +119,29 @@ multi-rating-key metadata endpoint. Batches retain native titles, artwork, GUIDs
 and watch state, remain bounded to 50 distinct native numeric keys, and reject
 duplicate or unrequested responses. Global Discover IDs never enter this path;
 the shared loader retains individual/search recovery for unavailable copies.
+
+## Cinema Trailers
+
+`cinemaPreviews` creates an authenticated [PMS play queue](https://developer.plex.tv/pms/)
+for the exact library item. It sends `extrasPrefixCount` even at zero (pre-roll
+only) and never retries a possibly delivered POST on a different address. Only
+clips preceding the requested movie are eligible. The selected row
+can itself be a trailer; its queue ID is not a library rating key. A missing or
+different first feature yields no clips.
+
+Local trailers and custom clips need their own rating key and a playable
+`/library/parts/…` resource. Both modes also accept Plex Pass trailers with
+a canonical library key and verified IVA video parts. Those parts redirect
+outside PMS, so Plozz requests a server transcode by rating key instead. It
+never uses the IVA path for direct playback, scrubbing or download. If PMS
+cannot transcode the clip, playback moves on. For an attached trailer, Plozz
+prefers a local file and knows the movie from its extras endpoint.
+
+Preview playback rechecks clip identity and part eligibility against fresh
+metadata. In a server queue, an explicit `parentRatingKey` or
+library `parentKey` can identify an advertised movie if the current viewer can
+read it. Titles, artwork and the requested feature are never substitutes for
+a missing parent.
 
 ## Extra resume fallback
 
@@ -182,6 +240,16 @@ excluded. The library Recommended view retains `libraryHubs` behavior.
 An explicitly added library Recently Added row follows the library's native
 Recently Added hub, including its paging key. In TV libraries this preserves
 Plex's choice of episode, season or show rather than sorting shows by `addedAt`.
+For movies, a one-item-per-hub index locates that key without downloading stream details
+for unrelated recommendations. If the small index omits the row or its key,
+retry the original stream-enriched menu and honor its keyed or inline result.
+For a complete sorted or filtered row, pin the validated key to one traversal.
+The shared pager can then overlap native shelf pages when Plex returns a total,
+using the server's raw offsets even if filtering removes items. Without a total,
+it follows continuations serially. A keyless shelf must start at zero and cover
+its reported total before it can serve as a complete inventory, even if Plex
+omits `more`. Count raw records, not just locally visible videos. Ordinary
+source-order previews do not fetch the full shelf.
 Home continues to use the canonical Continue Watching feed rather than
 duplicating a resume/on-deck hub inside each library.
 
@@ -209,8 +277,9 @@ Home and library Continue Watching share the same endpoint selection: items hub,
 plain hub, then legacy on-deck only after an initial unsupported, invalid-response,
 or decode failure. An empty successful hub is authoritative. Authentication,
 rate-limit, cancellation, transport, and failures after a decoded page do not
-switch feeds or publish partial results. Home still applies its video and
-hidden-library filtering after the complete feed is available.
+switch feeds or publish partial results. A returned card keeps even a brief
+offset; it does not need additional evidence that the viewer finished a prior
+episode. Home still applies its video and hidden-library filtering.
 
 Exhaustive feed pagination detects repeated server items using namespaced
 `ratingKey` and metadata `key` aliases. A global Plex GUID is only a fallback
@@ -351,7 +420,10 @@ segments, AAC audio, and WebVTT text subtitles for Automatic, H.264, and HEVC.
 The explicit target replaces the Generic profile's defaults; codec preferences
 and bitrate/resolution ceilings remain unchanged. Quality-controlled playback
 validates the same profile through `/decision` before opening `start.m3u8` and
-rejects an incompatible returned container or video codec.
+rejects an incompatible returned container or video codec. If Plex returns HTTP
+400 for Automatic's combined HEVC/H.264 offer, the player tries H.264 alone
+once, with the same version and quality limits. A device that already offered
+only H.264 does not repeat the request.
 
 WebVTT is a separate subtitle rendition, not a subtitle muxed into ordinary
 MP4: the profile declares an explicit HLS `subtitleProfile` target alongside

@@ -54,7 +54,7 @@ no focus effect may cover a neighboring logo, programme or row. Custom focus
 preferences retain the existing fallback. Row heights and font sizes are unchanged.
 Guide labels read native focus directly to switch their neutral highlight and
 contrasting text together, without glass or a focus animation. Resting controls
-retain their lightweight tile fills. Sidebar controls keep native Liquid Glass.
+retain their lightweight tile fills.
 Focused elapsed time keeps the highlight brightness; a translucent dark
 shading behind the label dims only the remaining time. It follows the time
 direction in RTL, clamps to the cell, and does not invent progress for future
@@ -63,6 +63,24 @@ Time labels start at
 their tick, flush with the corresponding cell edge. While a TV preview connects
 or buffers, its player supplies a small activity indicator beside the matching
 channel's header metadata, without resizing the title or guide.
+On Apple TV, live channel previews can play behind the guide or in a top-right
+picture with the same corner radius as the guide panel. It fills the space above
+the guide with equal top, right, and bottom insets. If the channel is too wide
+to fit beside the programme text, the picture stays right-aligned and vertically
+centered rather than cropping. Fullscreen keeps the viewer's zoom setting.
+Select slides the guide down and Back brings it up, whether
+the selected live channel is already playing or still loading. Only native
+fullscreen presentation waits for the guide; a new tune starts immediately.
+A video already playing behind the guide stays fullscreen throughout both
+slides when previews remain enabled after watching. Reduce Motion removes
+the slide. For software-decoded channels, Select expands local rewind
+retention and Back returns it to a bounded playback
+cushion without replacing the decoder or changing the selected live delay.
+Apple TV still controls actual display-mode changes through its Match Content settings.
+Without a visible live preview, the upper trailing corner can show the focused
+programme's picture. Missing artwork, a channel logo without a
+programme image, or a failed image leaves the corner empty. These changes do
+not move the channel name or rows; the native sidebar's tab sits above the name.
 The TV logo column is 140 points wide. Artwork has 20-point side
 clearance and four-point vertical clearance, giving compact marks more height
 without letting wide marks crowd the edges. Stacked wordmarks fit within the
@@ -91,6 +109,20 @@ account no longer available to the profile is not listed. Standalone URL and
 file playlists keep their own editors and parental approval controls. Eligible
 legacy playlist accounts can be restored explicitly from Settings → Sources;
 displaying a saved enrollment does not grant account access.
+
+Removing an IPTV source prevents automatic rediscovery. Explicitly adding the
+same account again restores its removed guide enrollment for that viewer only.
+Editing a connection or leaving **Show in guide** off does not restore it.
+
+For an Xtream or remote playlist account, **Alternate server addresses** accepts
+other addresses from the same provider, not a second subscription. The setup
+form keeps this under **Advanced options**; an authorized viewer can also edit
+it on the Live TV source page. Under **Saved addresses**, **Edit** lets the
+viewer remove several addresses with one confirmation. Plozz times parallel
+requests to the configured server roots without sending sign-in details or
+opening streams. It prefers a responsive address and tries eligible alternatives
+one at a time using the same account. The check does not measure video bandwidth
+or buffering.
 
 An enrolled IPTV account offers **Refresh guide**, which revalidates the guide without
 refreshing the playlist or interrupting playback. Existing listings survive a
@@ -186,6 +218,9 @@ There is no portable-state initialization or sync registration for this cache.
 Portable state applied to another profile must not clear the displayed profile's
 snapshot, pending selection, or persisted cache. A same-profile apply invalidates
 channel identities until that profile's catalog owner republishes them.
+If the selected profile is missing from the roster or access is denied, Home
+hides cached cards without deriving an approval identity from the display-only
+fallback profile. It reevaluates access when the real profile becomes available.
 
 Home performs at most 24 candidate lookups in the already indexed catalog when
 the Live TV owner publishes a snapshot. It never reads/decrypts a full lineup,
@@ -263,17 +298,21 @@ Other pages' profile shortcuts are unchanged. Category tiles use
 shorter minimum heights while retaining channel counts and Dynamic Type growth.
 On Apple TV, the categories sidebar places the same source menu above
 **Search**, with icon-only **Multiviews** and **Manage channels** buttons beside
-Search. These use the same native Liquid Glass treatment as detail-page actions,
-with native regular sizing and the detail actions' 30-point icons in 38-point
-labels. Both control rows span the same width as the categories. The viewport
-leaves room outside those bounds for native shadows while the leading fade
-still ends before pinned navigation icons. There is no second custom background or focus outline,
+Search. These use native bordered buttons. On tvOS 26, leave the system fill
+untinted so idle controls stay subdued and the whole focused button stands out.
+Both control rows span the same width as the categories. The glass panel
+uses the same inset above the source menu, beside the controls and between the
+controls and the station column. The source menu uses the same playlist or
+connected-server icon as Settings. The viewport
+leaves room inside the panel for native focus shadows. There is no second custom background or focus outline,
 and accessible names and help text are retained.
 Directional handling belongs to the originating control, not a parent reading
 the newly focused control. Focus moves across the action row before entering
 the guide, and mirrors in RTL. Down from Manage channels enters the category
 list without selecting a filter. Focus handoffs do not dim controls, including
-on first arrival while the top navigation still owns focus.
+on first arrival while the top navigation still owns focus. The focused
+category has a capsule highlight like Search; the checkmark still identifies
+the selected category.
 Ordinary sidebar-to-guide handoff does not hide
 app navigation or change its content insets; fullscreen playback return and
 Search retain their separate navigation suppression.
@@ -323,6 +362,10 @@ instead of embedding a second timeline guide. Source, regional, favorites,
 guide-only, hidden-channel and authorization boundaries still apply to both kinds of result; a program
 title match does not require a matching channel name. Selecting a channel starts
 the existing inline preview; selecting a program opens its existing details.
+The 28-day program search projects library channels without publishing guide
+cells or moving the edit boundary. It searches each overlapping revision's cycle
+once off the main actor and repeats only matching slots up to the result limit.
+These future results, unlike a published guide window, can change after an edit.
 Watching from those details clears the search query while retaining the selected
 source. Selecting a result outside the previous category returns to all categories
 so the playing channel is included in the guide and channel transport.
@@ -403,8 +446,9 @@ remain Debug-only; neither is a production default or a source offered to users.
 
 On Apple TV, Live TV remains inside the selected native tab/sidebar, including
 its normal title/header. Browsing never presents a separate fullscreen host or
-reparents the player to reveal navigation. One Back from the guide or browsing
-controls belongs to native navigation. The native sidebar also owns the leading
+reparents the player to reveal navigation. One Back from the current guide time
+opens and focuses the guide sidebar. Back from that sidebar belongs to native
+navigation. The native sidebar also owns the leading
 direction from categories (Left in LTR, Right in RTL). Search, dialogs, pending
 channel preparation, and expanded playback retain their own Back handling.
 Menu round trips preserve the guide and playback session; a genuine
@@ -418,10 +462,13 @@ Automatic entry reuses the account's saved channel catalog. Explicit Refresh
 channels, Refresh sources, and retry actions bypass that cache and await the
 replacement, including when the saved playlist has no channels.
 
-Search and the active-channel artwork stay aligned, with an additional 16-point
-clearance below native navigation. Pinned navigation keeps its existing inset.
+Search and the guide keep clearance below native navigation. Pinned navigation
+keeps its existing inset.
 The full-height source/Search/categories pane collapses when focus enters the TV
-guide and returns on a leading-edge move. The pane slides and fades as one unit
+guide and returns on a leading-edge move or a single Back press at the current
+guide time. Both restore focus to the remembered sidebar control, or the selected
+category on first entry. Back from a future listing still returns to Now first.
+The pane slides and fades as one unit
 over 0.28 seconds while the guide resizes; Reduce Motion suppresses the animation.
 The reveal interceptor is active only while the pane is collapsed; the same
 leading-edge press must restore the pane's last focused control, not merely open
@@ -442,9 +489,8 @@ first category over the source switcher, while closing navigation restores the
 actual control from which it was opened. The remembered control is also the
 entry preference if navigation interrupts the opening before its moving native
 focus item can be captured.
-With pinned navigation, the moving pane fades through the extra content inset,
-reaching full transparency before the navigation icons. The stationary feather
-does not dim the resting controls or leave a translucent copy behind the rail.
+As the pane opens or closes, the stationary glass outline clips the moving controls
+and categories at its rounded edge. They never draw over the video or navigation outside it.
 The category list remains lazy; no per-row animation timers or rasterized
 snapshots are used. Mobile layouts choose the sidebar or category directory
 from the available window dimensions, not the device name.
@@ -455,6 +501,43 @@ Native-menu round trips, sidebar focus restoration, and preview-session
 identity have remote regressions; hosted rendered-pixel tests cover synchronized
 Search/Multiviews/category movement, mixed-source guide rows, guide travel, and
 rapid reversal.
+
+### IPTV programme archives
+
+Guide replay uses the channel provider's recording, not a local buffer. It can
+start an airing that began before the viewer tuned in. An in-progress airing
+plays a **finite recording through tune time**, not a growing live stream.
+Availability requires the original programme start to be inside the advertised
+retention period (inclusive, in 24-hour days). Future starts, zero playable
+duration and malformed airings are rejected. The supported bounds are 1–365
+retention days and at most 48 hours per programme. A longer provider archive does
+not imply the guide contains that much history.
+
+- **Xtream accounts:** A live channel must declare `tv_archive=1` and a positive
+  integer `tv_archive_duration` in days. The standard `/timeshift/` request uses
+  the panel's `server_info.timezone`, a `yyyy-MM-dd:HH-mm` start, and duration
+  rounded down to whole minutes. Seconds within a start minute or an ambiguous
+  repeated local minute cannot be represented; no device-time-zone guess is made.
+  Output is TS, or HLS when only HLS is advertised among supported formats.
+- **M3U files, URLs and playlist accounts:** An individual `#EXTINF` must specify
+  `catchup-days`, `catchup-source` (up to 4,096 ASCII bytes), and either
+  `catchup="default"` (absolute or root-relative URL) or `catchup="append"`
+  (query parameters starting with `?` or `&`). Both require the live stream's
+  exact origin. Templates must identify the start **and** end or duration:
+  `{utc}`, `{start}`, `${start}` are Unix start seconds; `{utcend}`, `{end}`,
+  `${end}` are exclusive Unix end seconds; `{duration}`, `${duration}` are
+  elapsed seconds. For example, `catchup-source="/archive/{utc}/{duration}.ts"`
+  or `catchup-source="&start=${start}&end=${end}"`. Append preserves existing
+  query parameters. A nonzero `catchup-correction`, unknown substitution,
+  mode-only declaration, or other dialect (e.g. `shift`, Flussonic, or
+  programme-ID VOD) does not enable replay.
+
+Only availability travels with a guide row. A raw source's private template is
+resolved from its authorized import and saved only inside the source-bound
+encrypted channel record. Account playback retains the existing credentialed
+provider and loopback lease. Old catalogs without archive declarations stay
+live-only until refreshed (re-import older account-backed local files). Replay
+never tries a guessed URL or falls back to the live channel.
 
 ### IPTV accounts and large catalogues
 
@@ -696,6 +779,16 @@ observable without advancing freshness. Missing windows load on demand. This
 policy does not promise background execution while the OS suspends the app.
 Standalone prototype-source fetching retains its separate existing HTTP cache.
 
+Scrolling within the same server and time window lets an in-flight guide block
+finish, then requests the latest visible rows. Intermediate scroll positions
+are not queued. Leaving the guide or changing authorization cancels the work.
+
+A Jellyfin-compatible server can explicitly advertise a remote live HTTP
+channel that needs neither a tuner handle nor transcoding. Plozz uses the
+account's normal stream endpoint for that source, not the supplied external
+URL. Ordinary tuner sources still require an owned handle; a direct-play flag
+alone is not enough.
+
 Successful empty IPTV windows become retryable on use after 60 seconds. Truly
 empty XMLTV sources (no programme elements) use the same maximum negative-cache
 lifetime, honoring shorter HTTP freshness, including after restoration and
@@ -712,8 +805,9 @@ within its reuse limit, and not awaiting an explicit refresh. Otherwise the requ
 tries the whole-guide `xmltv.php` endpoint before native listings. Channels whose
 listings cover the complete requested window need no native request. Missing or
 partly covered channels use `get_simple_data_table`, including streams without
-XMLTV guide IDs. Nonempty native listings replace that channel's incomplete batch
-listings; empty, malformed or unavailable native answers retain the batch listings.
+XMLTV guide IDs. Native listings take precedence on overlap; non-overlapping
+XMLTV airings remain available, including earlier history missing from the native
+table. Empty, malformed or unavailable native answers retain the batch listings.
 A transient native failure stops further requests and preserves retrieved listings
 as an explicitly incomplete result; authentication and cancellation remain terminal.
 An unavailable batch endpoint (HTTP 404, 405 or 501) is remembered in memory until
@@ -798,9 +892,16 @@ count, so another refusal continues the exponential sequence rather than
 restarting at five minutes. Cancellation does not record a new refusal. Guide
 backoff does not affect playback or lineup requests.
 
+Server lineups are published before startup guide requests. A pending listing
+request from one account must not prevent switching to another account's
+channels or requesting its visible listings.
+
 Xtream without an explicit XMLTV URL advertises per-channel guide loading.
 Startup discovery and guide preparation warm only the first 12 channels, then
-browsing requests its bounded neighborhood. Preparation counts describe that
+browsing requests its bounded neighborhood. Xtream startup warmup uses the
+grid's half-hour anchor so opening the guide can reuse the same six-hour request.
+After a lineup reload, the grid rechecks visible coverage even if the channel IDs
+did not change. Preparation counts describe that
 sample, not the complete lineup. Explicit XMLTV sources still prepare the complete
 catalog through one shared index; neither mode opens streams during preparation.
 
@@ -1106,6 +1207,7 @@ Provider/type and status share one secondary line, with compact row insets rathe
 than another full layer of group padding. Long content can still wrap.
 Playlist icons on TV, iPhone, and iPad optionally load the source origin's favicon, with a generic
 fallback; no playlist credentials or third-party favicon service are used.
+GitHub repository and raw-file URLs use the generic icon rather than the hosting site's mark.
 Connected media servers reuse `ProviderBrandMark`, including the same Plex,
 Jellyfin, and Emby logos and focus-aware colors used elsewhere in Settings.
 Their identity comes from the active profile's account metadata, not their
@@ -1260,7 +1362,11 @@ is no prior in-memory history to migrate on the first updated launch.
 
 - Browse, search names/numbers/categories/sources, filter and sort.
   Live TV opens to Categories by default. The profile-scoped **Live TV opens to**
-  preference in Settings > Live TV can select Guide instead.
+  preference in Settings > Live TV can select Guide instead. On Apple TV this
+  applies when returning from another destination, even if the guide stayed
+  mounted. Guide restores an available selected channel without an extra remote
+  press; opening and closing app navigation without changing destinations
+  preserves the current focus.
   Narrow windows show a grid of category tiles and an All channels tile, each
   with its eligible channel count. Selecting a tile opens that category's guide
   without tuning; Categories returns to the directory and its previous position.
@@ -1290,11 +1396,16 @@ is no prior in-memory history to migrate on the first updated launch.
   row without tuning a channel. Back without selecting a category still restores
   the previous guide position. Mobile searches both channels and programs across
   categories, restoring the prior category on Close; TV retains its separate scopes.
-  On TV, the guide and Search use `PrototypeNativeGuideList`, a native collection
-  view that recycles visible rows while retaining the shared SwiftUI row controls.
-  The focus engine no longer traverses a full-catalog set of synthetic lazy-stack
-  placeholders. Each row has its own hosting boundary, preserving the logo/programme
-  focus column and keeping keyboard-collapse scrolling aimed at the actual row.
+  The programme grid uses a native collection view with reusable UIKit station
+  and programme controls and a pinned time ruler. The standalone Apple TV guide
+  places one stationary glass panel over the full-screen channel preview; it
+  uses an opaque panel with Reduce Transparency or increased contrast. Channel
+  details sit just above that panel: an unscheduled channel shows its category
+  and name, and a scheduled programme keeps its timing even without a synopsis.
+  Missing text leaves more of the picture visible above the title, without
+  moving the grid as focus changes. Search
+  retains its separate hosted-row collection, keeping keyboard-collapse scrolling
+  aimed at the actual result.
   Stable row identities and cached row configuration avoid rebuilding unrelated
   rows as focus moves. The native layout computes frames only for the requested
   viewport, using the guide's shared Dynamic Type-scaled row and section-label
@@ -1405,16 +1516,22 @@ is no prior in-memory history to migrate on the first updated launch.
   margin; native top-bar/sidebar styles keep their tighter leading spacing.
   The selected category uses a checkmark rather than a second focused-looking
   box. Favorites are grouped in the guide, not a separate sidebar button.
-  The More menu is gone: sorting, Auto preview, Favorites-only and guide-only
+  The More menu is gone: sorting, Live previews, Favorites-only and guide-only
   preferences are in Settings > Live TV. Sources and Guide time remain
   directly available through channel/programme context menus; failed or empty
   imports also expose Sources beside Retry.
-  On Apple TV, each profile is asked about live previews on its first Live TV visit
-  with available channels. "Turn on previews" initially has native focus, but no
-  automatic playback starts until it is selected. "Keep previews off" and Back
-  both keep previews off and complete the choice. Settings > Live TV > Auto preview
-  can change the choice later. The completion flag is profile-scoped and independent
-  of filter saves; legacy saved values alone do not count as a choice. Inactive,
+  On Apple TV, a compact “Enable live previews?” dialog appears on each profile’s
+  first Live TV visit with available channels after installing or upgrading to
+  the new placement prompt, unless the profile already chose in Settings.
+  Behind the guide initially has focus. Focusing it or
+  Top right pans the silent illustrated broadcast behind a stationary miniature
+  guide or inside its corner picture. Both illustrations start with the cable
+  car clear of the title and hold that frame with Reduce Motion. No channel
+  is tuned until selection. No preview and Back both keep
+  previews off. Settings > Live TV > Guide preferences > Live previews changes
+  placement later. A previous on/off answer or a style saved by an older build
+  does not skip the prompt. After an explicit choice it does not appear again
+  for that profile. Filter saves do not count as a choice. Inactive,
   backgrounded, or unauthorized profiles cannot answer the prompt. iPhone and iPad
   retain tap-to-play and do not show this prompt.
   The loading and populated guide share one view so loading the first channel
@@ -1553,20 +1670,35 @@ is no prior in-memory history to migrate on the first updated launch.
   programmes; guide data loads around the viewed time, not all seven days at
   once. Returning from Search restores the browsed time and its extended span.
   The time ruler stays above the vertical list and follows the same horizontal
-  offset, with day labels after midnight. Its leading label identifies the
-  visible channel group instead of showing a date and buttons.
+  offset, with day labels after midnight. When the Apple TV guide contains
+  multiple groups, the current group has a full-width heading above the clock
+  labels, on the same leading edge and in the same type as the group headings
+  between rows. A channels-only guide keeps the compact ruler.
   Guide time in the context menu retains the date and Earlier/Now/Later controls.
-  Earlier/Later shifts the
-  window from one day back through seven days ahead, subject to source coverage.
+  Earlier/Later shifts the window in two-hour steps. The default is one day
+  back; playlist guide retention or an account's replay window can extend that
+  to seven days. Listings are only available when supplied by the source.
+  The forward limit is seven days.
   The time anchor does not jump at the half hour while browsing; **Now** recenters
   it on the current wall clock. The header pointer tracks that same clock.
   Focused programme details above the grid show the full title and broadcast times,
   including for very narrow cells.
+- **Replay** opens a past programme on an IPTV channel that advertises a
+  compatible archive. **Watch from Start** opens the recorded portion of a
+  programme still airing, up to the time requested. Neither requires that
+  Plozz was playing the channel earlier. Open programme details or the guide
+  cell's context menu; selecting a replayable past cell also starts replay.
+  **Watch channel** still tunes live. Archive playback ends at the end of
+  the recording and does not record the channel or fall back to live.
+  Programme search covers current and upcoming listings; browse earlier guide
+  times for past programmes. Replay is not available in Multiview.
 - Wide-guide stations, programme cells and horizontal scrollers share one scaled
   row height. Short programmes and clipped edge intervals cannot enlarge an
   entire row through timestamp wrapping, including cells outside the viewport.
   Wide cells prioritize titles rather than repeating timestamps/progress bars in
-  every row; very small slices show an ellipsis. Compact touch cards retain times.
+  every row. The UIKit timeline fades the leading edge of a programme already
+  in progress at the start of the guide. A visible slice shows a title only if
+  the full title or at least two whole words plus an ellipsis fit. Compact touch cards retain times.
   Their time widths remain accurate, and full titles/times remain available
   through accessibility and programme details.
 - iPhone and narrow iPad windows use compact rows with horizontally browsable
@@ -1618,6 +1750,9 @@ the preview unavailable while the new source loads; no second decoder or held-fr
 crossfade is used.
 Plozz channels play normal library files through that decoder, with a scheduling
 controller choosing the file and position; they are not actual live broadcasts.
+With **Original** audio selected, each scheduled title uses the same original-language
+lookup as ordinary playback. If the language is unknown, the file's default track
+plays. A manual language choice takes precedence on subsequent programs.
 Shared loading messages say **Loading channel** rather than “live stream.”
 Scheduled-channel playback uses **ON NOW**, **DELAYED**, and **Jump to now**;
 genuine stream sources retain their **LIVE** and **Go Live** controls.
@@ -1891,27 +2026,30 @@ protects programme details and a continuous bottom fade blends through the
 translucent upper guide into the solid page background.
 The picture remains anchored while either guide axis scrolls. The backdrop
 extends through the safe-area margins; only text and controls receive the
-navigation rail's leading inset. Selecting a ready preview slides/fades the guide
-away and expands the existing surface to unobscured, aspect-fit playback.
-Back restores the guide's row, program, filters and time position; it does not
-stop, reload or replace the engine. Reduced Motion removes the spatial animation.
+navigation rail's leading inset. On Apple TV the guide slides away from the
+picture, not the other way around. Its movement does not depend on first-frame readiness.
+Back returns to the guide without clearing its filters or restarting playback.
+Reduced Motion removes the spatial animation.
 On Apple TV, Search and surrounding navigation remain unavailable during the
-focus handoff. The playing channel's currently airing programme receives focus
-in the same Recent, Favorite or main-list occurrence used to start watching;
-programme rollover selects the new programme, and missing listings fall back to
-the channel. If a shortcut no longer exists, the same channel's main-list entry
-is used instead. A changed channel or offscreen programme is brought into view.
+focus handoff. Back resets the timeline to the current half-hour so the channel
+column is reachable without a second Back. The currently airing programme receives focus
+in the same Recent, Favorite or main-list occurrence used to start watching.
+If the guide clips the beginning of that airing at the new half-hour, the same
+tile keeps native focus. Programme rollover selects the new programme, and
+missing listings fall back to the channel. If a shortcut no longer exists, the
+same channel's main-list entry is used instead. A changed channel or offscreen
+programme is brought into view.
 Focus restoration waits for the row to mount and for native focus confirmation,
 not merely an assigned focus binding. A bounded station fallback releases the
 entry gates if it fails, so the guide cannot remain unreachable from Search.
 Moving from the sidebar toward the guide reveals its remembered occurrence even
 when that row was scrolled offscreen.
-Returning from fullscreen keeps the chosen channel playing while its guide
-focus is restored. **Auto preview** remains enabled by default after watching:
-subsequent focus movement uses the same 600 ms settling delay. The separate
+Returning from fullscreen keeps the chosen channel playing in the selected
+placement while guide focus is restored if **Preview after watching** is enabled.
+Subsequent focus movement uses the same 600 ms settling delay. The separate
 per-profile **Keep watching while browsing** setting opts into retaining the
-deliberately watched channel instead. Turning Auto preview off still prevents
-focus-driven tuning. No preview can commit during focus restoration, and stale
+deliberately watched channel instead. **No preview** disables both focus-driven
+tuning and post-watch guide playback. No preview can commit during focus restoration, and stale
 restoration callbacks cannot rearm it. The remote's Play/Pause also works during
 browsing.
 The normal tvOS player header has no Close button; Back returns to the guide.
@@ -2216,9 +2354,9 @@ so its returning preview cannot resize or reposition a picture during promotion.
 Holding Select does not also activate or promote the picture; cancellation leaves
 its position unchanged. A short Select or Make main video remains an explicit
 promotion action. The video with sound has a broad, soft, live-color glow that
-waits one second before appearing on a newly audible video, then fades in over
-three seconds and out over 1.5 seconds. Rapid focus moves cancel pending glows without delaying
-audio. The glow remains visible when focus moves to the toolbar.
+starts fading in as soon as the video becomes audible. The fade takes three
+seconds; moving audio to another video immediately reverses the old glow into
+its 1.5-second fade-out. The glow remains visible when focus moves to the toolbar.
 An unfocused audible picture also has a 44%-opacity border, two physical pixels
 plus one point wide, using a brighter tint of the live palette and the same activation fade. A fine dark edge
 separates it from bright or saturated footage without strengthening the broad glow.
@@ -2313,6 +2451,19 @@ Both use the same existing CloudKit engine. Source records reuse deployed
 encrypted fields in an isolated zone; old clients cannot erase them.
 Parental approvals, history grants and channel health remain device-local.
 Server sign-in credentials retain their existing authorization flow.
+
+**Sync Auto-Generated Plozz Channels** is a device-local choice under iCloud Sync.
+Turning it off keeps the current Plozz Channels guide usable and stops this installation from
+publishing or applying generated schedules. It does not stop source, favorite, or
+channel-organization sync. The transport still mirrors the shared Live TV zone.
+
+On rejoin, each profile keeps its local guide until a complete, verified shared
+lineup is available. The device checks the zone inventory, reuses unchanged record
+payloads and stages every referenced snapshot before replacing the timetable.
+Offline edits are not merged into the shared guide. A manual channel absent from
+the shared lineup stays local; an explicit shared channel tombstone is respected.
+A verified empty profile can seed from local schedules only without evidence of
+a previous shared guide. A failed fetch is not an empty profile.
 
 Server-source enablement and enrollment suppression travel through the
 non-secret portable channel. Incoming state cannot overwrite a local re-add,
@@ -2468,8 +2619,26 @@ is capped at 64 MiB, with 50,000 fingerprint/output entries across profiles; an
 unchanged collection larger than 64 MiB still qualifies. Wire formats, schedule
 agreement and polling cadence are unchanged.
 
-The journal enforces its **128 MiB serialized-storage bound** before writing.
-Each export and incoming preparation has a separate 128 MiB staging quota and
+The journal enforces its **128 MiB storage budget** before writing. Large
+payloads (8 KiB or more) use a local zlib frame only if it halves their size.
+Smaller or poorly compressible records stay in their original form. The charge
+includes the receipt and at least half the uncompressed payload, even when the
+file is much smaller. Thus a committed journal fits both the disk ceiling and
+the 256 MiB decoded staging ceiling. Each frame has a checked decoded length,
+checksum and end of stream; it restores the exact wire bytes, including fields
+this version doesn't interpret. No channel, pending change or deletion is
+discarded to make room. Charging uncompressed records at full size keeps the
+disk ceiling meaningful for them too.
+
+Existing Base64 and raw journals are validated before migration; eligible
+records are replaced atomically at the next write. Old Base64 expansion alone
+can be discounted when opening a legacy journal. Shrinking records are
+committed before growing ones, so an interrupted migration can resume with
+mixed formats. The cloud record format is unchanged; older app versions do
+not gain these local limits and cannot read compressed journal files on an
+in-place downgrade.
+
+Each export and incoming preparation has a separate 256 MiB staging quota and
 50,000-record bound, not a 64 MiB whole-library memory limit. Encoded records
 above a **4 MiB working buffer** spill to invocation-owned, memory-mapped files.
 Their file names are unlinked before payload bytes are written. Each returned
@@ -2478,7 +2647,11 @@ retained value, and process termination reclaims the backing without requiring
 `deinit`. Startup removes only recognized old numbered-record staging folders
 from this app's temporary directory, off-main, even when sync is disabled.
 These are per-operation working limits, not a claim that all simultaneously
-retained exports together occupy only 128 MiB.
+retained exports together occupy only 256 MiB. Sync may reconcile up to 400,000
+entries across saved schedule snapshots to accommodate overlapping lineups;
+the 200,000-item generation budget and 50,000-item per-snapshot limit are
+unchanged. Downloaded IPTV stations are not schedule entries: only stations
+with user-authored state (or existing sync records) participate.
 Journal reopening validates one wrapper at a time with the same bounded backing;
 prepared snapshot entries retain only validated identity and encoded bytes, not
 a second decoded copy of every item. Opt-in replay and failed-apply hydration use
@@ -2496,8 +2669,8 @@ The prior schedule remains authoritative until its replacement passes ordinary
 snapshot staging and definition compare-and-swap publication.
 
 Journal commits stage record descriptors rather than another fully serialized
-collection. The worker encodes and writes one bounded wrapper at a time; exact
-serialized sizes are checked before any new records are written. Storage quota,
+collection. The worker encodes and writes one bounded wrapper at a time; quota
+charges are checked before any new records are written. Storage quota,
 record-size and record-count failures remain explicit and never authorize a
 partial schedule. Retired temporary backing is reclaimed with its mappings; failed/cancelled
 operations retain no reusable authority. A fresh device can receive more than
@@ -2634,14 +2807,13 @@ has no top-right Close control. The connecting indicator does not intercept inpu
 must include video rendering and Back/Close while a channel is still connecting;
 the headless package test runner has no window scene to exercise TV focus.
 
-Live loads use `isLive: true`, the stable `.standard` join profile and native
-remote HLS with Aether's compatibility fallback. A native HLS route still uses
-AVPlayer internally; Aether owns route selection, engine state and recovery.
-The host uses actual live seekable ranges and Aether's Go Live API, never a
-fabricated movie timeline or a guessed seek target.
-Native HLS uses the origin's actual sliding window; no local DVR duration is
-invented. If compatibility recovery switches to ingest without a DVR window,
-timeshift controls disable rather than promising unavailable rewind.
+Live loads use `isLive: true`. The expanded single-channel player requests
+bounded local retention on compatible feeds unless the profile turns it off.
+Native HLS uses the origin's sliding window; Aether owns route selection,
+engine state and recovery. The host uses actual seekable ranges and Aether's
+Go Live API, never a fabricated timeline or a guessed seek target. See
+[Live rewind scrubbing](../Sources/FeaturePlayback/README.md#live-rewind-scrubbing)
+for route selection, disk limits, and preview/Multiview behavior.
 
 The host subscribes to `liveSourceReset` before loading. A fixed public channel
 reopens the same URL, with one automatic retune in flight, at least 20 seconds
@@ -2661,7 +2833,7 @@ Brief inactivity pauses the current feed and cancels pending tunes without
 releasing the current server lease. Background entry or leaving Live TV closes
 ordinary playback; an explicitly authorized mobile PiP/AirPlay continuation
 retains its exact player and preparation until it ends or loses authority.
-Returning to active browsing follows the Auto preview preference; touch browsing
+Returning to active browsing follows the Live previews preference; touch browsing
 still requires selecting a channel. Stop, failure, authorization changes and
 replacement invalidate outstanding loads and seeks. Ordinary VOD playback and
 its lifecycle remain unchanged.

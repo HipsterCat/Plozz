@@ -49,9 +49,11 @@ not remove its movies or shows. Rename and removal affect only this profile,
 not the household sign-in or navigation shortcuts. Each saved IPTV playlist
 has its own row even when several share an origin. Website logos use the
 public origin only; playlist addresses stay in secure storage. Xtream sources
-also have a **Live stream format** menu. The choice applies to the next live
-channel this viewer opens from this account. If the server only offers one
-format, Plozz uses it. Ordinary playlists keep their supplied stream URLs.
+also have a **Live stream format** menu. When both formats are advertised,
+MPEG-TS is the default unless this viewer has saved a choice for this account.
+Choose HLS if a provider's raw stream is unreliable or its HLS playlist offers
+a longer seek window. Changes apply to the next tune. If the server offers only
+one supported format, Plozz uses it. Ordinary playlists keep their supplied URLs.
 
 Mobile customization choice groups use the same Settings cards and content
 insets, including contained groups such as Hero content sources. TV row sizing
@@ -67,6 +69,8 @@ inside the library. This grouping never changes connection or credential identit
 
 On Apple TV, a newly opened Settings page should focus its first enabled
 content control, not the Back button. Back remains reachable with the remote.
+When the Settings root remounts, it scrolls the remembered category into view
+before the pinned sidebar hands focus back to it.
 
 PublicMetaDB connection and tracking settings are shared across TV and mobile.
 **Connect PublicMetaDB** opens direct, secure key entry on mobile without
@@ -83,8 +87,18 @@ through read-only verification. A credential-persistence failure stays visible;
 closing the form cannot imply that the required retry succeeded.
 The replacement and disconnect launchers are ordinary native buttons; only
 their confirmed actions have the destructive role.
-The server watch-status setting explains watched status and playback progress
-without repeating its row label or adding a server-count availability message.
+The server watch-status setting uses marking a movie watched as its example:
+the update applies to matching copies on all the viewer's servers.
+**Use only trackers for watch history** is an experimental per-profile opt-in under Trackers.
+It leaves the cross-server sync preference intact but hides it while on. Servers
+and media shares still supply playable titles, not watched status or resume
+positions. Connected, enabled video trackers supply the history; disconnecting
+all of them leaves Continue Watching and Up Next empty. With multiple trackers,
+a newer pause can resume a previously completed title; completion wins a tie.
+A tracker without playback positions can still contribute watched episodes to
+Up Next. Both shelves require a matching playable library item. Turning the
+setting off restores server history without backfilling tracker-only plays.
+Watchlists and favorites are independent.
 Native media menus, Picks, list entries and history records share title-level
 controls for explicit tracker history and ratings. Publishing
 and deleting contributions require confirmation and fresh readback; votes use
@@ -209,16 +223,41 @@ uses a native date picker; TV currently uses native ISO-8601 text entry with
 explicit time-zone validation. Shared mutation state blocks double submission,
 cancels on exit and prevents immediate retries of uncertain writes.
 
-Settings search opens **Auto-hide controls** in Playback on TV, iPhone, and iPad.
-It defaults to **While playing**. **While playing
-or paused** also clears the paused picture after four idle seconds without
-resuming playback. **Never** leaves dismissal to the viewer. VoiceOver and
-Switch Control suspend automatic dismissal regardless of the profile setting.
+Settings search opens **Auto-hide controls** or **Auto-hide delay**
+under Playback → Player on TV, iPhone, and iPad. The profile mode defaults to
+**While playing**. **While playing or paused** also clears the paused picture
+without resuming playback. **Never** leaves dismissal to the viewer and hides
+the delay control. VoiceOver and Switch Control suspend automatic dismissal.
+The delay is local to the device, defaults to 4 seconds and adjusts from 0
+(immediate) to 10 seconds. The mobile slider uses 0.05-second steps, with
+one guide mark per whole second. The TV stepper uses
+quarter-second steps. Video starts with controls hidden regardless of the delay.
+The delay applies on resume, and on pause only when paused controls can also hide.
+The helper shows how long manually opened controls stay up after the last
+input: the selected delay or 4 seconds, whichever is longer.
+Multiview is independent.
+Apple TV's **Player** group also contains **Show and hide controls by tapping the remote**,
+independent of Seeking. It applies to the on-demand player.
 
 Playback starts with **Autoplay & Up Next**, **Intros, credits & more**, and
-**Resuming playback** on Apple TV, iPhone and iPad. **Streaming quality** follows on
-mobile only. The remaining order is **Seeking**, **Player**, **Audio**, **Video**,
+**Resuming playback** on Apple TV, iPhone and iPad, followed by **Streaming quality** on mobile only.
+The remaining order is **Seeking**, **Player**, **Audio**, **Video**,
 **Versions**, **Discs**, **Advanced**. External player stays under **Advanced**.
+
+**Settings → Trailers & music → Trailers before playback** shows On or Off
+and opens a separate page. It starts off and is independent of Home and detail trailers.
+**Automatic** uses the playing server’s trailers or pre-rolls first. If none
+are available, Plozz picks trailers from the profile’s movie libraries.
+**Server only** never falls back: Jellyfin and Emby can supply movie or episode
+queues; Plex supplies movie queues only. Plex also supports **Pre-roll only**.
+**Plozz** skips server queues and works with network shares and Silo too.
+With no native queue provider, enabling selects Plozz without a one-option menu.
+The count applies to Plozz picks and Plex movies, not to Jellyfin or Emby.
+
+With multiple eligible libraries, Automatic and Plozz link to **Plozz trailer libraries**.
+Reorder or disable libraries here without changing Home, navigation, the playing
+server's queue or the feature itself. A single enabled library needs no editor.
+Both watched filters default on. Kids profiles have no cinema controls.
 
 Playback's **Video** section groups Video upscaling and beta-only Dolby Vision
 conversion in one card, followed by a card for Video buffer
@@ -249,32 +288,58 @@ the formatting rules and retained metadata are documented in
 
 On mobile, Appearance starts with the shared visual theme cards, Gradient
 Backgrounds and Liquid Glass. Cards, Artwork and Circadian Mode form a separate
-group below. Theme search results open Appearance directly.
+group below. Theme previews share one horizontally scrolling row. Mobile swatches
+are 75 by 55 points and widen equally for longer localized labels. Each shows a short heading line
+and two poster tiles with subtle caption lines, inset from the rounded corners.
+Theme search results open Appearance directly.
 Theme previews on mobile and TV update immediately with Gradient Backgrounds,
 using the app's shared ambient mesh or the theme's flat background. System
 continues to preview both light and dark.
 
+**Plozz logo** chooses the Home Screen icon. Default uses the filled-letter
+wordmark; Plozzy uses the outlined TV icon. Both use the same in-app lettering and
+the outlined mascot for expressions; Classic keeps its pixel icon and
+expressions. UIKit's alternate icon is the source of truth for the whole
+installation, not a profile or iCloud preference. The App Store image and
+static TV Top Shelf banners are shared and don't follow this choice. On mobile,
+the final Appearance section shows app-icon-sized previews in a single horizontal
+row. Each icon is centered in a square above its label for equal top and side
+padding. The default icon keeps the framing and silhouette of its iOS export.
+tvOS declares its alternate image stacks as an array in `CFBundleIcons`.
+Keep Xcode's alternate app icon names setting on iOS only; it generates a
+dictionary that App Store Connect rejects on tvOS.
+To regenerate the artwork on macOS, install `tools/brand/requirements.txt` in a
+Python environment and run `python3 tools/generate_brand_assets.py` from that environment.
+
 On mobile beta builds, Appearance → Music player sits beneath the theme controls
 in the same group and exposes the per-profile choices Match App Theme (default),
-Artwork, Black, Dark, and Light. Its visual cards reuse the app-theme picker
-layout and shared preview-card styling, with each platform's actual player
+Artwork, Black, Dark, and Light. Its visual cards use shared preview-card
+styling, with each platform's actual player
 background. Match App Theme previews the current app theme and Gradient Backgrounds;
 explicit choices stay independent. The picker updates the active player's
 settings model directly, without changing the app theme or music browsing pages.
 Preview-card title heights match only within each visible row; wrapped labels
 do not add empty space to other rows or single-column accessibility layouts.
-Both mobile grids own even 8-point outer insets and gaps through
+Mobile preview grids and strips own even 8-point outer insets and gaps through
 `settingsPreviewRow()`, without a second row inset from the group. Their 18-point
 card corners nest inside the 26-point settings group; the 8-point preview inset
 leaves 10-point swatch corners. Ordinary rows keep their 16-point insets.
+Illustrated Cards rows, including the color picker, use `settingsIllustratedRow()`
+for a 16-point gutter on every side. Single-line controls keep their compact height.
 Onboarding and TV retain their standalone card geometry.
 Settings search reaches the same
 control; production mobile builds hide the page and its search entry. The TV-only track
 details toggle is not offered on mobile.
 
-Ordinary Settings text inputs use CoreUI's `SettingsInputRow` for a persistent
-label above the native field. Existing settings groups/panels own backgrounds and
-insets; the row does not add another surface or replace native editing, secure
+Metadata Providers → Custom uses the shared reorder list. Drag a provider across
+Disabled or use its context menu to disable or re-enable it. The Disabled area
+remains visible even when all providers are enabled. On mobile, the empty
+drop area's dotted outline sits equally far from the card's sides and bottom.
+
+Ordinary Settings text inputs use CoreUI's `SettingsInputRow` with a native
+placeholder and a persistent accessible name, not a caption above the field.
+Existing settings groups/panels own backgrounds and insets; the row does not
+add another surface or replace native editing, secure
 entry, keyboard traits, focus, validation, or save behavior. Home row names, Seerr
 connection fields, TMDB tokens, custom player URLs, and mobile subtitle-language
 codes share this treatment. Search, authorization-code entry, diagnostic-message
@@ -310,6 +375,15 @@ connections; the existing Kids-profile restrictions still apply. The full-bleed
 mark is sized against the Language globe without changing the icon column.
 Downloads follows Libraries in the mobile profile card and uses that profile's
 existing download model. It remains hidden for Kids profiles and unavailable on tvOS.
+
+Seerr account, server and quality choices use the visible controller in the
+requesting scene, including over season sheets. `MediaRequestButton` supplies
+the popover anchor on mobile. A single native popover slides between choices
+without dismissing between steps. Tap outside or use Escape to cancel.
+Reduce Motion switches in place. tvOS
+retains native alerts. Opening Settings prepares the selected account's
+request controls; see [Seerr connections](../SeerService/README.md).
+
 On mobile, the active profile's avatar and name form the first row of this same
 settings card, matching the tvOS grouping. The household Profiles entry remains
 under Manage Plozz. The shared section has no scope footer; device and sync
@@ -324,14 +398,14 @@ visibility preferences are independent of autoplay and Up Next behavior.
 Playback's **Video upscaling** control is shared by TV and mobile and is
 profile-scoped. Automatic is the default, including profiles saved before the
 setting existed; Off, Standard and Animation are explicit alternatives.
-Only Automatic needs a hint: it chooses Animation for titles identified as anime
-or tagged as animation, otherwise Standard. Keep engine and format limits in the
+Only Automatic needs a hint: it enhances 720p and below, using Animation for
+titles identified as anime or tagged as animation. Keep other format limits in the
 [playback reference](../../docs/playback-engines.md), not in the row.
 
-Movie & show details → Trailers & music is the shared destination for trailer
-availability, independent Home autoplay and detail background playback. Home →
-Hero links to the same controls. Off suppresses trailer lookups, manual actions,
-and autoplay without erasing surface preferences or disabling theme music.
+Movie & show details and Home → Hero both link to **Trailers & music**.
+Under **Home & details**, turning **Trailer sources** off suppresses manual
+trailer actions and background autoplay without erasing surface preferences,
+disabling theme music or changing trailers before playback.
 Server only permits local/server trailers, excluding YouTube links even when
 supplied by a server or already cached. Server + YouTube preserves background
 preparation of manual links; YouTube never autoplays. Each surface retains its
@@ -343,8 +417,9 @@ controller, not the split view, preserving sidebar scroll position and search.
 Profile changes and parental relocking also invalidate the detail identity.
 Mobile disclosure and action rows share `settingsActionRow()` from CoreUI;
 composite controls retain separate minimum touch targets with
-`settingsControlTarget()`. Per-view customization menus respond across their
-whole title/value row, not only the value. Native toggles remain independent.
+`settingsControlTarget()`. Use `SettingsMenuRow` for cross-platform selections
+or [CoreUI's mobile menu helpers](../CoreUI/README.md) for iPhone and iPad.
+Native toggles remain independent.
 Do not put `SettingsFormButtonStyle` inside `settingsActionRow()`: it overrides
 the mobile padding while the group omits its own insets. Grouped Live TV links
 inherit the TV form style from `SettingsSectionGroup` instead.
@@ -499,9 +574,8 @@ This remains available when Hero is off and does not enable it automatically.
 On TV with Showcase selected, search instead focuses the Hero layout choice;
 changing layout still requires an explicit selection.
 
-Mobile customization menus reuse `SettingsMenuValue`, the value/chevron rendering
-used by `SettingsMenuLabel`. Playback details, per-view labels, and item-tap actions
-retain their native menus and adaptive labels without separate value pills.
+Mobile customization menus use `SettingsControlMenu`. Tapping anywhere in the
+selection row opens the native menu from its value while the title stays in place.
 Artwork by view, label customization, and Hero subpages also use the shared
 mobile `SettingsPageList` surface and `SettingsSectionGroup` rows. They inherit
 the same page margins, headers, separators, corner radius, theme/gradient
@@ -577,19 +651,14 @@ asked once after this migration; reporting stays off until they choose to share.
 Either choice continues setup and survives relaunch and profile switching.
 Help & Diagnostics can change it later. Consent is not synced or transferred.
 The prompt and its primary Share Diagnostics and secondary Don't Share actions
-use the shared Settings card, with
-48-point content insets on tvOS and the standard card insets on mobile.
+use the shared Settings card. On iPhone and iPad the two centered page actions
+stack and fill the width inside the standard card insets. Apple TV retains its
+adaptive arrangement, 48-point insets, and native focus sizing.
 Like other first-use prompts, it supplies the palette's neutral accent to native
 controls rather than inheriting the system-blue tint.
-Its circular info button uses the same native secondary action style as Don't
-Share (Liquid Glass where available). On mobile, the glass circle is 44 points
-across and the GitHub action is 44 points tall at the default text size, scaling
-with Dynamic Type. Flexible native button sizing sets the glass height rather
-than enlarging the label vertically. The mobile GitHub label adds 6 points of
-trailing padding while retaining the icon's native leading inset.
-Older mobile systems retain 44-point minimum
-targets, and tvOS keeps its native control sizing.
-It sits 12 points inside the card's top-trailing corner, independently of its
+The mobile GitHub link and circular Info button use the shared regular inline
+action, matching face heights and retaining a 44-point minimum tap target.
+Info sits 12 points inside the card's top-trailing corner, independently of its
 content insets. It opens the shared sheet with detailed disclosures, the
 optional-sharing explanation and the Privacy Policy link; opening or dismissing
 it does not choose consent. The footer contains only the GitHub repo link, which
@@ -603,8 +672,15 @@ Automatic reports describe technical errors, app/device information, screen
 categories and performance diagnostics, not a blanket anonymity guarantee.
 Manual uploads disclose additional playback/connection records and the user's
 required message, which is sent as written apart from surrounding whitespace.
-Submission copy does not promise confirmed server delivery. Privacy-policy
-content is maintained on the website.
+Send shows an inline spinner until the reporting endpoint acknowledges both
+the technical envelope and linked feedback by their full IDs. Only then does
+the form say **Sent** and clear the message. An unconfirmed or partial send
+keeps the draft for retry after a bounded wait; the SDK retains its normal
+offline delivery behavior. Ingestion acknowledgment does not guarantee indexing.
+Search `report.reference` for the five-character code; it is not a unique ID.
+On mobile, Copy sits beside the code. A separate action opens a public GitHub
+bug report draft containing only the code. Apple TV displays it for transcription.
+Privacy-policy content is maintained on the website.
 Manual attachments are constructed from typed activity categories/severity,
 bounded technical operation timings, and structured playback/source journals.
 Library browsing, recommendations and Continue Watching failures retain their
@@ -678,7 +754,8 @@ TV shows the current percentage instead of notches, so each 1% Left/Right press
 has visible numeric feedback. This control opts into the shared fast hold-repeat:
 the unchanged 0.45-second initial delay, then one percentage point every 0.03 seconds
 instead of the standard 0.08 seconds. Other controls retain their existing speed.
-Mobile keeps its native slider and 1% precision. Saved values are not changed
+Mobile shows the title and percentage above a full-width native slider with
+1% precision. Play preview uses its own Settings action row. Saved values are not changed
 merely by opening the control.
 New/reset preferences start at 25%; existing saved volumes are not raised.
 There is no explanatory paragraph under the preview action; playback errors
@@ -706,8 +783,10 @@ for Continue Watching and Recently Added counts (4 by default, 1–20 each).
 `TopShelfSettingsModel` stores preferences in the current Apple TV user's
 standard defaults, shared by that user's Plozz profiles and excluded from profile transfer and sync. Household settings require an
 adult profile; changing these counts never broadens the shelf's content access.
-The page explains how top-row apps appear on the Apple TV Home Screen. The
-default-on **Show Top Shelf** switch clears published media when disabled and
+The **Show Top Shelf** label explains that the Home Screen typically shows
+the shelf for the most recently used Plozz profile after an Apple TV profile switch.
+See the [on-device findings](../TopShelfKit/README.md#apple-tv-profile-switching).
+The default-on switch clears published media when disabled and
 hides the count controls while retaining both counts for re-enabling.
 The category uses a monochrome Home Screen icon with the shelf highlighted.
 Posters / Full Screen reuse the shared `PreviewCard` focus and selection style
@@ -726,8 +805,13 @@ The former height-channel switch and **Rendering layout** picker are also remove
 including their Settings search results. Legacy profile flags and device layout
 values cannot enable conversion.
 
-**Remember audio language per series** stores only the selected language, not a
-specific audio track or format. Its label needs no explanatory footer.
+**Remember audio per series** matches a manual pick against each episode's
+language, commentary or audio-description role, track name, channel count and
+codec. Stream numbers never carry between files. An untagged track needs a
+distinguishable match; otherwise playback uses the usual audio defaults.
+**Preferred audio language** keeps generic French, Spanish, Portuguese and
+Chinese, alongside common regional dubs and explicitly identified Mandarin and
+Cantonese. It does not change the app language or subtitle preference.
 
 On TV, related control groups can share one section heading through
 `SettingsConnectedControlGroups`: an 8pt gap and tighter 8pt facing corners keep
@@ -735,7 +819,9 @@ them connected, while the section's outer corners retain the standard radius.
 Audio language controls share the first group; Prefer lossless audio occupies
 the second, retaining its device-local preference and helper.
 Autoplay switches share a group, separate from the Up Next card and its
-conditional timing control. These use the existing surfaces and native controls,
+conditional **Show at least** timing control. Credits normally trigger the card;
+the selected time before the end is the latest it can appear when a successor is known.
+These use the existing surfaces and native controls,
 without an enclosing card or changing the independent settings.
 
 **Skip intros, credits & more** uses one profile-scoped master switch on the
@@ -1016,7 +1102,10 @@ watch history and planning-list behavior are documented in
   and Hero source selection uses the enabled library inventory. Discovering
   libraries for those controls must not restore a separate management list.
 - **Home rows** is one shared arrangement editor on TV, iPhone and iPad.
-  Normal rows open their own settings with a **Row name** field.
+  Rows share the custom editor's **Name**, **Layout**, and applicable landscape **Logo**
+  controls. **Default** restores a built-in row's native cards; Continue Watching
+  keeps its dedicated artwork and playback controls. Creating and editing a custom
+  row use the same full form, including content sources, sorting, and filtering.
   Saving applies a profile-specific heading,
   and clearing it restores the original heading. Names survive hiding, reordering,
   preset changes, and temporary source unavailability without renaming server content.
@@ -1038,7 +1127,7 @@ watch history and planning-list behavior are documented in
   On TV, ordinary row names, existing collection names, and navigation names save
   when native text editing ends, whether through Done or keyboard Back. Back
   closes the keyboard without also leaving the editor. There is no second Save
-  action. A secondary checkmark and **Saved** appear beside the field label only
+  action. A secondary checkmark and **Saved** appear below the field only
   after a changed name saves; the status remains until editing starts again.
   It adds no remote focus stop and announces success to VoiceOver.
   A failed name save retains the draft and shows **Couldn't save** with Retry.
@@ -1066,6 +1155,13 @@ watch history and planning-list behavior are documented in
   the action from the editable rows. Edit/Done switches to native movement controls
   with no Hidden drop zone. Hero and Row style remain separate Home settings.
   Mobile uses the shared page inset without extra gutters.
+  **Upcoming** includes movies, series premieres, season premieres, and other
+  episodes by default. Each Upcoming row has its own **Include** choices.
+  In **Add row → Custom row → Content**, selecting only **Upcoming** creates a
+  release row with its own name, layout, and filters. Its preview uses the Home release
+  rail at Home's mobile width, without a second Settings inset. Adding other sources
+  uses the normal mixed-content editor instead. Hiding or reordering an Upcoming
+  row doesn't affect another copy or the full calendar.
   Add row separates **Custom row** from **Available rows** not already
   shown. Empty results omit the empty heading; discovery failures show source
   errors and Retry instead of claiming no rows are available. A custom row's
@@ -1090,12 +1186,13 @@ watch history and planning-list behavior are documented in
   key path, so checkmarks update immediately in retained TV destinations without
   a separate selection cache.
   The editor separates Content from Layout (see [Home terminology](../../CONTEXT.md)).
-  Content, a single-line **Name** input, **Sort**, **Filter**, and **Layout** share one Settings group;
-  the name label stacks above its input at accessibility text sizes.
+  Content, a single-line **Name** input, **Sort**, **Filter**, and **Layout** share one Settings group.
   Mobile Sort, Filter, Layout and Logo menus match the other editor rows' 44-point minimum
   content height before group insets, without changing unrelated Settings menus.
   Choose Posters, Landscape or Featured presentation, with **Logo** below Layout
-  for landscape rows. Once content is selected, a live real-title preview appears
+  for landscape rows. Apple TV Showcase offers Posters and Landscape. It previews
+  a synced Featured row as Posters without rewriting its Classic or mobile layout.
+  Once content is selected, a live real-title preview appears
   below the controls without another enclosing card, with eight additional points
   separating it from the controls. Empty drafts omit the preview.
   The preview uses Home's actual heading, rail spacing, viewport-fitted card
@@ -1263,7 +1360,7 @@ watch history and planning-list behavior are documented in
   changes apply to subsequent work, not seamless migration of an active stream.
   Network-share aliases are a separate feature.
 - `ProfileSettingsCategory` in CoreUI owns the cross-platform profile category
-  order, names, icons, and summaries: Playback, Subtitles, Live TV, Libraries,
+  order, names, icons, and summaries: Playback, Subtitles, Trailers & music, Live TV, Libraries,
   Appearance, Screens & Navigation, Trackers, Language. Compact mobile windows
   use native push navigation; regular-width windows use a sidebar and detail stack.
   Both mobile layouts share their category section and destinations. Appearance
@@ -1272,7 +1369,9 @@ watch history and planning-list behavior are documented in
   Size is last inside Cards. Screens & Navigation groups App navigation,
   All screens, Home, Libraries, and Movie & show details. Mobile navigation editing includes
   every enabled video library from the shared discovery inventory and Music on beta
-  builds when a music library is available. Refreshing Libraries updates the available shortcuts
+  builds when the Music tab's library check finds music. Hiding Music removes only
+  the shortcut; it stays under Hidden so the profile can show it again.
+  Refreshing Libraries updates the available shortcuts
   without resetting saved hide/order choices.
   Home, Downloads, and Search are the iPhone/iPad defaults, even before content
   discovery. Watchlist, Live TV, Settings, All Libraries, and individual libraries
@@ -1285,10 +1384,13 @@ watch history and planning-list behavior are documented in
   Pages opened from More use their existing stack's single navigation bar: Back,
   an inline title, and page actions share one row. The outer More bar is hidden
   only while showing a destination and restored on return. Direct tabs keep their
-  normal title styles; deeper pages keep their own back navigation.
-  The bridge resolves destinations from native `UITab` objects when present:
-  newer iOS versions leave the legacy `viewControllers` array empty. More-row
-  interception and destination matching must use the same controller inventory.
+  normal title styles; deeper pages keep their own back navigation. When a
+  navigation edit moves a page out of More, it loses its More Back button
+  even if UIKit's hidden More stack still holds the page.
+  The bridge matches an existing controller to its native `UITab` through
+  `controller.tab`. It identifies direct pages by their visible bar items and
+  attached controllers, without asking tabs to create pages during layout or
+  selection. It uses the legacy controller inventory only when there are no native tabs.
   Downloads composes the shared Back item inside its page toolbar so its actions
   do not displace the shell's root navigation control.
   Library tabs use the same content-kind icons as tvOS and library names without
@@ -1331,6 +1433,8 @@ watch history and planning-list behavior are documented in
   the engine defaults; 10, 20, 30 and 45 seconds trade live delay and potentially
   slower channel changes for buffering resilience. This device-local preference
   is excluded from profile transfer and does not change scheduled library channels.
+- **Local live rewind** in the same group is a profile playback setting, not a
+  device buffer preset. See [Live rewind scrubbing](../FeaturePlayback/README.md#live-rewind-scrubbing).
 - `HeroSettingsControls` — Hero keeps content selection, watched filtering, item
   count, and automatic changes together, shared by TV and mobile. **Ratings** and
   **Trailers** each show their current On/Off state and open their detailed
@@ -1439,7 +1543,13 @@ watch history and planning-list behavior are documented in
   per marker with Movies, TV Shows, and Anime exceptions or **Use default**.
   Subtitles is its own profile category for mode, the shared/Live TV style
   editors, language, downloading and per-series memory; downloading still
-  follows the active profile's provider capabilities.
+  follows the active profile's provider capabilities. On iPhone and iPad the
+  subtitle language picker offers **Device Default** and the same common languages
+  as Apple TV. **More languages** searches by name or code, and previously entered
+  codes remain selected until the viewer changes them. **Downloading subtitles**
+  keeps shared preferences on the parent page. Its **OpenSubtitles** row opens
+  the provider's search permission and optional account settings.
+  See [playback and download allowances](../FeaturePlayback/README.md#opensubtitles-during-playback).
   Both subtitle-style editors deliberately use the full workspace for their large
   live preview; this is the only width exception. The shared
   `SettingsPageStack` retains parents and owns typed routes, local child pages,
@@ -1458,14 +1568,19 @@ watch history and planning-list behavior are documented in
   by server like the detail page. It shows up to three, then a "+N more" count.
   These are configured source names, not discovered sections such as Movies or
   Music, so they remain visible before discovery or while a server is offline.
-  Profile categories start with Playback, Subtitles,
+  Profile categories start with Playback, Subtitles, Trailers & music,
   Live TV and Libraries, then Appearance, Screens & Navigation, Trackers and Language.
   Appearance, Screens & Navigation and Trackers retain concise explanatory subtitles.
   Artwork remains profile-owned; Metadata Providers remains shared under Everyone.
+  Artwork's Metadata Providers row opens a nested page, so Back returns to Artwork and
+  that row; Metadata's Artwork shortcut still replaces the stack, so moving between
+  the two never grows it.
   Kids profiles retain their existing parental authorization and household restrictions.
-  About is a compact
-  root summary with version/build, release notes and community QR codes; credits,
-  Help & Diagnostics and the adult-only sign-out action follow in one group.
+  About uses the standard uniform panel inset around its version, description,
+  release notes and Privacy Policy button. The version row shows Plozzy in blue
+  on light surfaces and pastel on dark ones, including when focus inverts the
+  row. Classic always keeps its original pixel colors. Community QR codes follow, then credits,
+  Help & Diagnostics and the adult-only sign-out action in one group.
   `SettingsRowStyle` and `SettingsContext` provide shared controls and dependencies.
   The navigation viewport extends through the vertical safe area, keeping
   the initial top inset inside its scrollable content instead of clipping pages
@@ -1497,8 +1612,9 @@ watch history and planning-list behavior are documented in
   Illustrated groups use 16pt padding on every side and a 16pt gap without a
   divider between previews and controls, including Theme, Cards and Navigation.
   Ordinary form groups share that 16pt inset and a concentric 12pt focus radius.
-  Illustrated cards derive their outer chrome from the same contained radius and
-  do not scale through the inset on focus; standalone/onboarding cards are unchanged.
+  Illustrated groups wrap the standard 28pt preview card in a 44pt outer corner.
+  Artwork retains its 16pt radius inside the card's 12pt padding. Focus and
+  selection follow the same card outline without scaling through the group inset.
   Group headings, compact labels, toggle/stepper labels, helper copy and ordinary
   separators use one 28pt leading text keyline. Static copy inherits its inset
   from the group; already-padded control labels consume it instead of doubling it.
@@ -1511,6 +1627,9 @@ watch history and planning-list behavior are documented in
   without a subtitle-download provider. TV uses the shared whole-row menu in Subtitles;
   mobile includes it in Subtitles > Behavior. Prefer SDH permits regular-subtitle
   fallback; Only SDH does not. The same saved preference also filters searches.
+- **iCloud Sync > Sync Auto-Generated Plozz Channels** controls the generated guide
+  for every profile on this device, not other devices. It defaults on under existing iCloud consent.
+  Re-enabling adopts each profile's shared guide; other Live TV preferences continue syncing.
 - **iCloud Sync > Troubleshooting** remains reachable with sync off. The grouped
   breakdown is an on-demand local-ledger snapshot of encoded payload bytes and
   record counts, not an iCloud quota or network-usage measurement. Pending uploads
@@ -1585,7 +1704,12 @@ watch history and planning-list behavior are documented in
   auto-download) lives here; the subtitle *look* is now adjusted in the
   player while watching.
 - **Send Diagnostics** on TV and mobile uses the existing crash-reporting consent.
-  On mobile, the input gives the placeholder and draft the same inset. Successful
+  In error Details, **Send Diagnostics** reveals the form without submitting it.
+  Confirmation asks viewers to include the code in a separate bug report.
+  Sending does not file an issue.
+  Mobile Settings uses equal insets around the message, send action and confirmation.
+  Settings and error forms place Send and the information button at opposite ends of the action row.
+  The placeholder and draft share the same alignment. Successful
   submission clears the draft on both platforms and keeps the field editable.
   Starting a new message clears the confirmation without reopening the form.
   Failure keeps the draft available for retry.

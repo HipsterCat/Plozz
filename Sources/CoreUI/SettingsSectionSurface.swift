@@ -6,10 +6,6 @@ extension ContainerValues {
 }
 
 #if os(iOS)
-private extension EnvironmentValues {
-    @Entry var settingsUsesSignInFields = false
-}
-
 private struct SettingsSignInTextFieldStyle: TextFieldStyle {
     func _body(configuration: TextField<Self._Label>) -> some View {
         configuration
@@ -27,6 +23,7 @@ public enum MobileSettingsMetrics {
     public static let rowVerticalInset: CGFloat = 10
     public static let descriptionBottomInset: CGFloat = 12
     public static let controlVerticalInset: CGFloat = 4
+    static let controlContentInset = descriptionBottomInset - controlVerticalInset
     public static let rowMinHeight: CGFloat = 52
     public static let previewGridInset: CGFloat = 8
     public static let previewCardInset: CGFloat = 8
@@ -86,8 +83,7 @@ public extension View {
     /// Simple credential forms keep native placeholders and persistent accessible names.
     @ViewBuilder func settingsSignInFields() -> some View {
         #if os(iOS)
-        environment(\.settingsUsesSignInFields, true)
-            .textFieldStyle(SettingsSignInTextFieldStyle())
+        textFieldStyle(SettingsSignInTextFieldStyle())
         #else
         self
         #endif
@@ -105,12 +101,30 @@ public extension View {
 
     @ViewBuilder func settingsPreviewRow() -> some View {
         #if os(iOS)
-        padding(MobileSettingsMetrics.previewGridInset)
-            .containerValue(\.settingsContentOwnsInsets, true)
+        settingsRowInsets(horizontal: MobileSettingsMetrics.previewGridInset, vertical: MobileSettingsMetrics.previewGridInset)
         #else
         self
         #endif
     }
+
+    /// Illustrations and stacked controls need the full text gutter above them,
+    /// rather than the compact vertical inset of a single-line native control.
+    @ViewBuilder func settingsIllustratedRow() -> some View {
+        #if os(iOS)
+        settingsRowInsets(horizontal: MobileSettingsMetrics.rowInset, vertical: MobileSettingsMetrics.rowInset)
+        #else
+        self
+        #endif
+    }
+
+    #if os(iOS)
+    /// Replaces the group's default insets for a row that lays out its own content.
+    func settingsRowInsets(horizontal: CGFloat, vertical: CGFloat) -> some View {
+        padding(.horizontal, horizontal)
+            .padding(.vertical, vertical)
+            .containerValue(\.settingsContentOwnsInsets, true)
+    }
+    #endif
 
     /// Use inside a control's label when it shares a row with other controls.
     @ViewBuilder func settingsControlTarget() -> some View {
@@ -124,26 +138,152 @@ public extension View {
 }
 
 #if os(iOS)
-/// Keeps the minimum target inside the native menu trigger, including its empty space.
-public struct SettingsControlMenu<Content: View, Label: View>: View {
-    private let content: Content
-    private let label: Label
+/// Only the value participates in the system menu transition. Forward taps
+/// elsewhere in this row to the same native control, not to the List cell.
+private struct SettingsMenuActivation: UIViewRepresentable {
+    let valueFrame: CGRect
 
-    public init(@ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label) {
+    final class Target: UIView {
+        var valueFrame = CGRect.zero
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            !valueFrame.isEmpty && bounds.contains(point) && !valueFrame.contains(point)
+        }
+
+        @objc func activateMenu() {
+            let center = CGPoint(x: valueFrame.midX, y: valueFrame.midY)
+            guard let window, bounds.contains(center),
+                  let control = window.hitTest(convert(center, to: window), with: nil) as? UIControl,
+                  control.showsMenuAsPrimaryAction, control.isEnabled,
+                  bounds.insetBy(dx: -1, dy: -1).contains(convert(control.bounds, from: control)) else { return }
+            control.performPrimaryAction()
+        }
+    }
+
+    func makeUIView(context: Context) -> Target {
+        let target = Target()
+        target.addGestureRecognizer(UITapGestureRecognizer(target: target, action: #selector(Target.activateMenu)))
+        return target
+    }
+
+    func updateUIView(_ target: Target, context: Context) {
+        target.valueFrame = valueFrame
+        target.isUserInteractionEnabled = context.environment.isEnabled
+    }
+}
+
+private struct MenuValueBounds: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct SettingsMenuContentStyle: LabeledContentStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        LabeledContent {
+            configuration.content.anchorPreference(key: MenuValueBounds.self, value: .bounds) { $0 }
+        } label: {
+            configuration.label
+                .padding(.vertical, MobileSettingsMetrics.controlContentInset)
+        }
+    }
+}
+
+private extension View {
+    func settingsMenuTarget() -> some View {
+        labeledContentStyle(SettingsMenuContentStyle())
+            // Stacked accessibility layouts otherwise shrink to the wider of the two texts.
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlayPreferenceValue(MenuValueBounds.self) { anchor in
+                if let anchor {
+                    GeometryReader { geometry in
+                        SettingsMenuActivation(valueFrame: geometry[anchor])
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
+            .transformPreference(MenuValueBounds.self) { $0 = nil }
+    }
+}
+
+public struct SettingsControlMenu<Content: View>: View {
+    private let title: LocalizedStringResource
+    private let value: Text
+    private let icon: String?
+    private let subtitle: LocalizedStringResource?
+    private let inset: Bool
+    private let titleIdentifier: String?
+    private let content: Content
+
+    public init(
+        _ title: LocalizedStringResource, value: Text, icon: String? = nil,
+        subtitle: LocalizedStringResource? = nil, inset: Bool = true, titleIdentifier: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.value = value
+        self.icon = icon
+        self.subtitle = subtitle
+        self.inset = inset
+        self.titleIdentifier = titleIdentifier
         self.content = content()
-        self.label = label()
     }
 
     public var body: some View {
-        Menu { content } label: {
-            label
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .settingsControlTarget()
+        let margin = inset ? MobileSettingsMetrics.rowInset : 0
+        SettingsDescribedControl {
+            LabeledContent {
+                Menu { content } label: {
+                    SettingsMenuValue(value)
+                        .padding(.trailing, margin)
+                        .settingsControlTarget()
+                        .accessibilityHidden(true)
+                }
+                .buttonStyle(.plain)
+            } label: {
+                Group {
+                    if let icon {
+                        Label { Text(title) } icon: { Image(systemName: icon) }
+                    } else if let titleIdentifier {
+                        Text(title).accessibilityIdentifier(titleIdentifier)
+                    } else {
+                        Text(title)
+                    }
+                }
+            }
+            .padding(.leading, margin)
+        } description: {
+            if let subtitle {
+                Text(subtitle)
+                    .padding(.horizontal, margin)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, inset ? MobileSettingsMetrics.controlVerticalInset : 0)
+        .settingsMenuTarget()
+        .containerValue(\.settingsContentOwnsInsets, inset)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(value)
     }
 }
 #endif
+
+public extension View {
+    /// Use `inset: false` inside composite rows that already supply their own margins.
+    @ViewBuilder func settingsMenuPicker(inset: Bool = true) -> some View {
+        #if os(iOS)
+        pickerStyle(.menu)
+            .frame(minHeight: 44)
+            .padding(.horizontal, inset ? MobileSettingsMetrics.rowInset : 0)
+            .padding(.vertical, inset ? MobileSettingsMetrics.controlVerticalInset : 0)
+            .settingsMenuTarget()
+            .containerValue(\.settingsContentOwnsInsets, inset)
+        #else
+        pickerStyle(.menu)
+        #endif
+    }
+}
 
 public struct SettingsMenuValue: View {
     private let value: Text
@@ -161,16 +301,12 @@ public struct SettingsMenuValue: View {
     }
 }
 
-/// A persistent label for a native settings input. The surrounding group owns its surface and insets.
+/// A native settings input with a persistent accessible name and optional save status.
 public struct SettingsInputRow<Input: View>: View {
     private let title: LocalizedStringResource
     private let status: Text?
     private let axis: Axis
     private let input: Input
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    #if os(iOS)
-    @Environment(\.settingsUsesSignInFields) private var usesSignInFields
-    #endif
 
     public init(
         _ title: LocalizedStringResource, status: Text? = nil, axis: Axis = .vertical,
@@ -183,24 +319,7 @@ public struct SettingsInputRow<Input: View>: View {
     }
 
     public var body: some View {
-        #if os(iOS)
-        if usesSignInFields {
-            VStack(alignment: .leading, spacing: 4) {
-                input
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityLabel(Text(title))
-                if let status { status.font(SettingsRowMetrics.descriptionFont) }
-            }
-        } else {
-            labeledInput
-        }
-        #else
-        labeledInput
-        #endif
-    }
-
-    @ViewBuilder private var labeledInput: some View {
-        if axis == .horizontal && !dynamicTypeSize.isAccessibilitySize {
+        if axis == .horizontal {
             LabeledContent {
                 VStack(alignment: .trailing, spacing: 4) {
                     input
@@ -219,27 +338,12 @@ public struct SettingsInputRow<Input: View>: View {
             }
             .settingsFormRowLayout()
         } else {
-            stackedInput
-        }
-    }
-
-    private var stackedInput: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title)
-                    .plozzForeground(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityHidden(true)
-                if let status {
-                    Spacer()
-                    status
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                input
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .accessibilityLabel(Text(title))
+                if let status { status.font(SettingsRowMetrics.descriptionFont) }
             }
-            .font(SettingsRowMetrics.descriptionFont)
-            input
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .accessibilityLabel(Text(title))
         }
     }
 }

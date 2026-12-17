@@ -43,7 +43,13 @@ extension AggregatedLibraryProvider {
 
     public func supportedSortFields(in containerID: String, kind: MediaItemKind) -> [SortField] {
         SortField.allCases.filter { field in
-            sources.contains {
+            if field == .lastEpisodeDateAdded {
+                return (kind == .series || kind == .unknown) && !sources.isEmpty && sources.allSatisfy {
+                    ($0.kind ?? kind) == .series && ($0.provider as? any MediaLibraryQueryProviding)?
+                        .supportedSortFields(in: $0.containerID, kind: .series).contains(field) == true
+                }
+            }
+            return sources.contains {
                 (($0.provider as? any MediaSortFieldProviding)?
                     .supportedSortFields(in: $0.containerID, kind: $0.kind ?? kind) ?? SortField.legacyFields).contains(field)
             }
@@ -129,6 +135,9 @@ extension AggregatedLibraryProvider {
                 } catch {
                     try Self.checkQueryCancellation(error)
                     PlozzLog.app.error("Aggregation: inventory unavailable for account \(source.accountID)")
+                    if episodes && page.sort.field == .lastEpisodeDateAdded {
+                        throw attributedFailure(error, sources: [source])
+                    }
                     if !episodes { await inventoryCounts.exclude(source.sourceKey) }
                     values.append(0)
                     failure = error
@@ -176,7 +185,7 @@ extension AggregatedLibraryProvider {
         let merged = MediaItemMerger.merge(records.map(\.identityItem), serverInfo: { inventoryServerInfo[$0] },
                                            identitySources: inventoryIdentitySources)
         return merged.map { item in
-            var record = LibraryQueryRecord(item, includeFormats: false)
+            var record = LibraryQueryRecord(projectingWatchHistory(item), includeFormats: false)
             record.reference.sources = record.reference.sources.filter { source in
                 bySource[LibraryBrowsePreferencesStore.address(
                     accountID: source.accountID, libraryID: source.itemID, mode: item.kind.rawValue
@@ -245,6 +254,6 @@ extension AggregatedLibraryProvider {
         guard refined.count == 1, let item = refined.first else {
             throw LibraryQueryFailure.refinedSources(items)
         }
-        return item
+        return projectingWatchHistory(item)
     }
 }

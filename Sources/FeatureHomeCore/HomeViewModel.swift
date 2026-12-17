@@ -145,18 +145,33 @@ actor HomeSnapshotPersistence {
 private final class HeroExposureState {
     private static var states: [String: HeroExposureState] = [:]
     private static var scopeOrder: [String] = []
-    private let scopeOwner: any HomeContentStoring
+    private let scopeOwner: (any HomeContentStoring)?
     var history: HeroExposureHistory
 
-    private init(history: HeroExposureHistory, store: any HomeContentStoring) {
-        self.history = history
-        self.scopeOwner = store
+    private(set) var hasLoaded: Bool
+
+    func restoreIfNeeded(_ stored: HeroExposureHistory?) {
+        guard !hasLoaded, var stored else { return }
+        stored.merge(history)
+        history = stored
+        hasLoaded = true
+    }
+
+    private init(history: HeroExposureHistory?, store: any HomeContentStoring) {
+        self.history = history ?? HeroExposureHistory()
+        self.hasLoaded = history != nil
+        // A file path survives reader disposal. Only instance-based identities
+        // need an owner to prevent reuse of their object address.
+        self.scopeOwner = (store as? HomeContentStore)?.isFileBacked == true ? nil : store
     }
 
     static func state(for store: any HomeContentStoring) -> HeroExposureState {
         let scope = store.persistenceScope
         if let existing = states[scope] { return existing }
-        let state = HeroExposureState(history: store.loadHeroExposureHistory(), store: store)
+        let history: HeroExposureHistory?
+        if let durable = store as? HomeContentStore { history = durable.cachedExposure }
+        else { history = store.loadHeroExposureHistory() }
+        let state = HeroExposureState(history: history, store: store)
         states[scope] = state
         scopeOrder.append(scope)
         while scopeOrder.count > 32 {
@@ -323,20 +338,49 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     public func presentationRows(
         rows: [HomeRow], content: Content, visibility: HomeLibraryVisibility,
         liveTV: HomeLiveTVSnapshot = .empty, presentation: LibraryPresentationSettings = .default,
-        showsEmptySectionMessages: Bool = true
+        showsEmptySectionMessages: Bool = true, now: Date = Date()
     ) -> [HomePresentationRow] {
         HomePresentationRow.resolve(
             rows: rows, content: content, visibility: visibility, liveTV: liveTV,
-            upcoming: upcoming.homeReleases, presentation: presentation,
+            upcoming: homeReleases(for: content, visibility: visibility, now: now), presentation: presentation,
             showsEmptySectionMessages: showsEmptySectionMessages,
             serverInfo: accounts.sourceServerInfo(), identitySources: identitySources
         )
     }
 
     public let upcoming = UpcomingFeedModel(cache: .shared)
+    private var episodeReleaseCheckedThrough = Date()
 
-    public private(set) var state: LoadState<Content> = .idle {
-        didSet { stateRevision &+= 1 }
+    public func homeReleases(
+        for content: Content?, visibility: HomeLibraryVisibility, now: Date = Date()
+    ) -> UpcomingHomeReleases {
+        let history = visibility.isGlobalRowEnabled(.continueWatching) ? content?.continueWatching : nil
+        return upcoming.homeReleases(continuingEpisodes: history ?? [], now: now)
+    }
+
+    func nextEpisodeBoundary(for visibility: HomeLibraryVisibility) -> Date? {
+        let choices = (HomeRowChoice.shared.filter(\.id.isUpcoming) + visibility.upcomingCopies).filter(visibility.isHomeRowVisible)
+        guard !choices.isEmpty else { return nil }
+        let releases = homeReleases(for: state.value, visibility: visibility, now: episodeReleaseCheckedThrough)
+        return choices.compactMap {
+            releases.nextEpisodeBoundary(after: episodeReleaseCheckedThrough, including: visibility.upcomingCategories(for: $0.id))
+        }.min()
+    }
+
+    func recheckEpisodeRelease(at boundary: Date, for visibility: HomeLibraryVisibility) {
+        let now = Date()
+        guard canLoadContent, currentVisibility() == visibility, boundary <= now,
+              boundary > episodeReleaseCheckedThrough else { return }
+        // One post-boundary history read covers every release missed while Home was away.
+        scheduleHistoryReload()
+        episodeReleaseCheckedThrough = now
+        upcoming.refreshIfStale(now: now)
+    }
+
+    private var loadedState: LoadState<Content> = .idle
+    public private(set) var state: LoadState<Content> {
+        get { isHistoryCurrent ? loadedState : .idle }
+        set { loadedState = newValue; stateRevision &+= 1 }
     }
     @ObservationIgnored private var stateRevision: UInt64 = 0
     @ObservationIgnored private var reenrichGeneration: UInt64 = 0
@@ -354,9 +398,15 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// (a loading row with no cards) until a request actually settles.
     @ObservationIgnored private var rowsAwaitingRetry: Set<HomeRowKind> = []
     @ObservationIgnored private var detailResumeByAccount: [String: [MediaItem]] = [:]
+    @ObservationIgnored private var lastSourceHistory: [String: [MediaItem]] = [:]
+    @ObservationIgnored private var liveHistoryPreviews: [String: [MediaItem]] = [:]
+    @ObservationIgnored private nonisolated(unsafe) var historyRemovalTask: Task<Void, Never>?
+    private let historyRemovalSync = ContinueWatchingRemovalSync()
+    @ObservationIgnored private var historyVisibility: HomeLibraryVisibility?
     /// Detail opens can use a server's native episode ids before the other servers
     /// finish, and after the visible row merges those copies into a single card.
     public var continueWatchingForDetail: [MediaItem] {
+        guard isHistoryCurrent else { return [] }
         let content = state.value
         let visible = hasReceivedLiveContent ? content?.continueWatching ?? [] : []
         let native = accounts.flatMap { detailResumeByAccount[$0.account.id] ?? [] }
@@ -390,13 +440,8 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     public private(set) var rowFailures: [HomeRowKind: AppError] = [:]
     public private(set) var continueWatchingDiagnostic: LibraryLoadDiagnostic?
     public var hasLiveContinueWatching: Bool { hasReceivedLiveContent }
-    /// Whether a Home snapshot actually exists on disk right now.
-    ///
-    /// Diagnostic-only, and deliberately cheap: the content store memoizes its first
-    /// decode. Exists so launch telemetry can tell "the snapshot is gone" apart from
-    /// "the snapshot is there but the restore is slow" — the two produce the same
-    /// one-frame skeleton on screen and need opposite fixes.
-    public var hasPersistedSnapshot: Bool { contentStore.load() != nil }
+    /// Diagnostic-only; a cold durable store is unknown until preparation finishes.
+    public var hasPersistedSnapshot: Bool { cachedRows != nil }
     /// Whether a live aggregation has completed at least once in this session.
     ///
     /// Consumers that would otherwise destroy durable state on an *empty* result
@@ -428,6 +473,10 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     public private(set) var skeletonLayout: [HomeRowLayout]
 
     private let accounts: [ResolvedAccount]
+    private let trackerWatchHistory: TrackerWatchHistory?
+    private var historyRevision: UInt64?
+    private var isHistoryCurrent: Bool { historyRevision == trackerWatchHistory?.revision }
+    private var trackerOnly: Bool { trackerWatchHistory?.enabled == true }
     private let aggregator: HomeAggregator
     private let layoutStore: HomeLayoutStoring
     /// Persists a bounded snapshot of the last successful `Content` so the next
@@ -435,6 +484,14 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// persist in `ArtworkImageCache`/`URLCache`) and then silently refresh. See
     /// `HomeContentStore`.
     private let contentStore: HomeContentStoring
+    private let accountsAreResolved: Bool
+    private var durableStore: HomeContentStore? { contentStore as? HomeContentStore }
+    public private(set) var needsLaunchPreparation = false
+    private var cachedRows: Content? {
+        guard !isInvalidated, !trackerOnly, isHistoryCurrent, isSnapshotAccessAllowed() else { return nil }
+        if let durableStore { return durableStore.cachedRows }
+        return contentStore.load()
+    }
 
     public func libraryArtworkSource(for library: AggregatedLibrary) -> LibraryArtworkSource? {
         guard let account = accounts.first(where: { $0.account.id == library.accountID }) else {
@@ -477,6 +534,8 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// client). Defaults to none so existing callers/tests are unaffected. (h2-cw-clamp)
     private let recentlyAppliedRecency: @Sendable () async -> [String: AppliedResumeRecord]
     private let contentPublisher: HomeContentPublishing
+    private let onInitialLiveLoadSettled: @MainActor () -> Void
+    @ObservationIgnored private var didNotifyInitialLiveLoadSettled = false
     /// What belongs on the Continue Watching row and how long a loaded row may be
     /// trusted. Shared with the aggregator so the limit, the staleness cutoff and
     /// the refresh window are one set of rules rather than three.
@@ -506,7 +565,8 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         var configuration: HeroConfigurationKey
         var disabledLibraryKeys: Set<String>
     }
-    @ObservationIgnored private var cachedHeroSelections: [HeroLaunchSelectionKey: [MediaItem]] = [:]
+    @ObservationIgnored private var cachedHeroSelections:
+        [HeroLaunchSelectionKey: (items: [MediaItem], retention: HomeContentStore.HeroRetention?)] = [:]
     @ObservationIgnored private var heroExposurePersistenceTask: Task<Void, Never>?
     @ObservationIgnored private var heroExposurePersistenceGeneration: UInt64 = 0
     /// View subscriptions disappear while detail/playback covers Home, but the
@@ -567,11 +627,12 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     @ObservationIgnored private var needsReenrichmentAfterPause = false
     private let isLoadingAllowed: @MainActor () -> Bool
     private let isSnapshotAccessAllowed: @MainActor () -> Bool
-    private var canLoadContent: Bool { !isInvalidated && isLoadingAllowed() }
+    private var canLoadContent: Bool { !isInvalidated && isHistoryCurrent && isLoadingAllowed() }
 
     public init(
         accounts: [ResolvedAccount],
         profileNamespace: String? = nil,
+        trackerWatchHistory: TrackerWatchHistory? = nil,
         aggregator: HomeAggregator = HomeAggregator(),
         layoutStore: HomeLayoutStoring = HomeLayoutStore(),
         contentStore: HomeContentStoring = NoOpHomeContentStore(),
@@ -592,9 +653,13 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         // valid snapshot (and `scheduleSnapshotClear()` destroyed it for the next
         // launch), leaving the page to re-fetch from scratch.
         accountsAreResolved: Bool = true,
-        contentPublisher: @escaping HomeContentPublishing = { _, _ in }
+        contentPublisher: @escaping HomeContentPublishing = { _, _ in },
+        onInitialLiveLoadSettled: @escaping @MainActor () -> Void = {}
     ) {
         self.accounts = accounts
+        let history = trackerWatchHistory ?? accounts.lazy.compactMap { $0.provider.trackerWatchHistory }.first
+        self.trackerWatchHistory = history
+        self.historyRevision = history?.revision
         self.profileNamespace = profileNamespace
         watchlistBrowse = WatchlistBrowseModel(
             store: WatchlistBrowsePreferencesStore(namespace: profileNamespace)
@@ -602,6 +667,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         self.aggregator = aggregator
         self.layoutStore = layoutStore
         self.contentStore = contentStore
+        self.accountsAreResolved = accountsAreResolved
         self.heroExposureState = HeroExposureState.state(for: contentStore)
         self.identitySources = identitySources
         self.currentVisibility = currentVisibility
@@ -609,21 +675,79 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         self.isLoadingAllowed = isLoadingAllowed
         self.isSnapshotAccessAllowed = isSnapshotAccessAllowed ?? isLoadingAllowed
         self.sectionDiagnostics = sectionDiagnostics
-        self.pendingWatchMutations = pendingWatchMutations
-        self.recentlyAppliedRecency = recentlyAppliedRecency
+        self.pendingWatchMutations = { history?.enabled == true ? [] : await pendingWatchMutations() }
+        self.recentlyAppliedRecency = { history?.enabled == true ? [:] : await recentlyAppliedRecency() }
         self.policy = policy
         self.contentPublisher = contentPublisher
+        self.onInitialLiveLoadSettled = onInitialLiveLoadSettled
         self.mediaItemActionHandler = mediaItemActionHandler
         let persisted = layoutStore.load()
         self.skeletonLayout = persisted.isEmpty ? HomeRowKind.defaultSkeletonLayout : persisted
-        // Hydrate last-known stable rows from disk. Continue Watching is deliberately
-        // replaced by its row-sized placeholder until fresh multi-server data lands;
-        // mixed/local heroes likewise wait for complete curation. Only a non-empty
-        // snapshot is used; anything else leaves
-        // `state == .idle` so a genuine first launch shows the normal loading state.
-        if var cached = IOTimingDiagnostics.measure(.homeModelLoad, {
-            contentStore.load()
-        }) {
+        needsLaunchPreparation = durableStore?.needsLaunchPreparation == true
+        hydrateCachedRows()
+        watchMutationObserver = NotificationCenter.default.addObserver(
+            forName: .mediaItemDidMutate, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.upcoming.refreshRevision += 1
+                if let mutation = MediaItemMutation.from(note) {
+                    self.applyWatchedState(mutation)
+                } else {
+                    self.recommendationContext.refresh()
+                    self.scheduleHistoryReload()
+                }
+            }
+        }
+        watchlistProviderObserver = NotificationCenter.default.addObserver(
+            forName: WatchlistProviderChange.notification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let change = note.object as? WatchlistProviderChange else { return }
+                self?.recommendationContext.refresh()
+                self?.scheduleCollectionRefresh(after: change)
+            }
+        }
+        observeHistoryAuthority()
+    }
+
+    private func observeHistoryAuthority() {
+        guard let trackerWatchHistory, !isInvalidated else { return }
+        withObservationTracking {
+            _ = trackerWatchHistory.revision
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.isInvalidated else { return }
+                let needsReload = self.isLoading || self.hasCompletedHomeLoad || self.isShowingCachedSnapshot
+                self.cancelPendingLoad()
+                self.topShelfPublishTask?.cancel()
+                self.durableWatchlistSaveTask?.cancel()
+                self.heroPersistenceTask?.cancel()
+                self.cachedHeroSelections.removeAll()
+                self.mutationsDuringLoad = []
+                self.historyRevision = trackerWatchHistory.revision
+                self.state = .idle
+                self.upcoming.invalidate()
+                self.upcoming.refreshRevision += 1
+                self.detailResumeByAccount = [:]
+                self.lastSourceHistory = [:]
+                self.liveHistoryPreviews = [:]
+                self.serverConfirmedTargets = []
+                self.unconfirmedContinueWatchingIDs = []
+                self.receivedLiveRows = []
+                self.publishedLoadRows = []
+                self.hasReceivedLiveContent = false
+                self.hasCompletedHomeLoad = false
+                self.isShowingCachedSnapshot = false
+                self.lastLoadedVisibility = nil
+                self.observeHistoryAuthority()
+                if needsReload { await self.load(showLoadingState: true) }
+            }
+        }
+    }
+
+    private func hydrateCachedRows() {
+        if var cached = IOTimingDiagnostics.measure(.homeModelLoad, { cachedRows }) {
             cached.libraries = Self.rehydratedLibraries(
                 cached.libraries,
                 accounts: accounts
@@ -717,33 +841,11 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
                 }
             }
         }
-        watchMutationObserver = NotificationCenter.default.addObserver(
-            forName: .mediaItemDidMutate, object: nil, queue: .main
-        ) { [weak self] note in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.upcoming.refreshRevision += 1
-                if let mutation = MediaItemMutation.from(note) {
-                    self.applyWatchedState(mutation)
-                } else {
-                    self.recommendationContext.refresh()
-                    self.schedulePlaybackReload()
-                }
-            }
-        }
-        watchlistProviderObserver = NotificationCenter.default.addObserver(
-            forName: WatchlistProviderChange.notification, object: nil, queue: .main
-        ) { [weak self] note in
-            MainActor.assumeIsolated {
-                guard let change = note.object as? WatchlistProviderChange else { return }
-                self?.recommendationContext.refresh()
-                self?.scheduleCollectionRefresh(after: change)
-            }
-        }
     }
 
     deinit {
         recommendationContext.invalidate()
+        historyRemovalTask?.cancel()
         if let watchMutationObserver { NotificationCenter.default.removeObserver(watchMutationObserver) }
         if let watchlistProviderObserver { NotificationCenter.default.removeObserver(watchlistProviderObserver) }
         collectionRefreshTask?.cancel()
@@ -773,6 +875,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// Settings/setup can pause the retained model without cancelling a valid
     /// load merely because SwiftUI re-hosted Home or pushed a detail page.
     public func cancelPendingLoad() {
+        historyRemovalTask?.cancel()
         loadGeneration &+= 1
         loadingVisibility = nil
         wantsReloadAfterCurrent = false
@@ -922,7 +1025,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// refresh (e.g. surfacing a brand-new resume after playback) — the currently
     /// loaded rows stay on screen until the fresh content swaps in, so there's no
     /// skeleton flash or focus reset for a background update.
-    public func load(showLoadingState: Bool) async {
+    public func load(showLoadingState requestedLoadingState: Bool) async {
         guard canLoadContent else { return }
         deferNavigationRefreshGeneration &+= 1
         // Coalesce concurrent loads. A load is a fan-out across every signed-in
@@ -961,6 +1064,8 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         loadFailures = [:]
         loadContinueWatchingDiagnostic = nil
         detailResumeByAccount = [:]
+        historyRemovalTask?.cancel()
+        liveHistoryPreviews = [:]
         defer {
             // The view may be covered when settings change, so a discarded load
             // must arrange its own replacement instead of leaving loading rows.
@@ -980,8 +1085,26 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
                 armCollectionRefresh()
             }
         }
-        PlozzLog.boot("HomeVM.load START vm=\(UInt(bitPattern: ObjectIdentifier(self).hashValue)) accounts=\(accounts.count) state=\(state.diagnosticName) silent=\(!showLoadingState)")
+        var showLoadingState = requestedLoadingState
         loadingVisibility = currentVisibility()
+        if needsLaunchPreparation, let durableStore {
+            guard isSnapshotAccessAllowed() else { return }
+            let intent = currentVisibility().intent
+            await HomeContentPrewarmer.shared.prepare { durableStore }
+            guard canLoadContent, generation == loadGeneration, isSnapshotAccessAllowed(),
+                  currentVisibility().intent == intent else { return }
+            if Task.isCancelled {
+                if retryCancelledPreparation { wantsReloadAfterCurrent = true }
+                return
+            }
+            heroExposureState.restoreIfNeeded(durableStore.cachedExposure)
+            if !isShowingCachedSnapshot, !hasReceivedLiveContent {
+                hydrateCachedRows()
+                if isShowingCachedSnapshot { showLoadingState = false }
+            }
+            needsLaunchPreparation = false
+        }
+        PlozzLog.boot("HomeVM.load START vm=\(UInt(bitPattern: ObjectIdentifier(self).hashValue)) accounts=\(accounts.count) state=\(state.diagnosticName) silent=\(!showLoadingState)")
         let homeLoad = HomeLoadLibraryInventory()
         await prepareVisibility(homeLoad)
         guard canLoadContent, generation == loadGeneration else { return }
@@ -1012,12 +1135,21 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
             continueWatchingDiagnostic = nil
             loadingRows = Set(HomeRowKind.allCases).subtracting(receivedLiveRows)
             state = .loaded(loadingPresentationContent)
-        } else if showLoadingState {
+        } else if showLoadingState, !isShowingCachedSnapshot {
             state = .loading
         }
 
-        let aggregator = self.aggregator
         let accounts = self.accounts
+        let namespace = profileNamespace
+        var configuredAggregator = self.aggregator
+        if !trackerOnly, accounts.count > 1 {
+            configuredAggregator.historyOrigin = await Task.detached(priority: .userInitiated) {
+                ContinueWatchingOrigin(namespace: namespace, accounts: accounts)
+            }.value
+            guard canLoadContent, generation == loadGeneration, currentVisibility() == visibility else { return }
+        }
+        configuredAggregator.previousHistory = !trackerOnly && historyVisibility == visibility ? lastSourceHistory : [:]
+        let aggregator = configuredAggregator
         let identitySources = self.identitySources
         let policy = self.policy
         let receiveResume: @Sendable (String, [MediaItem]) async -> Void = { [weak self] accountID, items in
@@ -1052,12 +1184,16 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         // fetched Continue Watching row so a reload doesn't revert it to stale
         // pre-play order while the server catches up (r8-cw-outbox-patch).
         var content: Content
+        var pendingForSections: [WatchMutation] = []
         let recommendationContext = recommendationContext
+        let releaseRows = visibility.collectionSections.isEmpty
+            ? UpcomingHomeReleases([]) : homeReleases(for: state.value, visibility: visibility)
         if !visibility.usesIndividualHomeRows {
             let aggregationTask = Task.detached(priority: .userInitiated) {
                 await HomeRecommendationScope.$current.withValue(recommendationContext) {
                     await aggregator.content(
                         from: accounts, policy: policy, visibility: visibility, homeLoad: homeLoad,
+                        releaseRows: releaseRows,
                         identitySources: identitySources, onContinueWatching: receiveResume,
                         onProgress: receiveProgress
                     )
@@ -1083,7 +1219,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
                 merged.continueWatching,
                 pending: pending,
                 appliedRecency: appliedRecency,
-                carryForward: state.value?.continueWatching ?? onScreenContinueWatching,
+                carryForward: trackerOnly ? [] : (state.value?.continueWatching ?? onScreenContinueWatching),
                 serverConfirmed: serverConfirmedTargets
             )
             noteUnconfirmed(reconciled: reconciledCW, fetched: merged.continueWatching)
@@ -1120,6 +1256,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
                 await HomeRecommendationScope.$current.withValue(recommendationContext) {
                     await aggregator.unmergedContent(
                         from: accounts, policy: policy, visibility: visibility, homeLoad: homeLoad,
+                        releaseRows: releaseRows,
                         identitySources: identitySources, onContinueWatching: receiveResume,
                         onProgress: receiveProgress
                     )
@@ -1134,13 +1271,14 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
             guard !unmergedTask.isCancelled, canLoadContent,
                   generation == loadGeneration, currentVisibility() == visibility else { return }
             noteServerConfirmed(unmerged.continueWatching)
+            pendingForSections = pending
             let reconciledCW = publishedLoadRows.contains(.continueWatching)
                 ? state.value?.continueWatching ?? []
                 : Self.reconcileContinueWatching(
                 unmerged.continueWatching,
                 pending: pending,
                 appliedRecency: appliedRecency,
-                carryForward: state.value?.continueWatching ?? onScreenContinueWatching,
+                carryForward: trackerOnly ? [] : (state.value?.continueWatching ?? onScreenContinueWatching),
                 serverConfirmed: serverConfirmedTargets
             )
             noteUnconfirmed(reconciled: reconciledCW, fetched: unmerged.continueWatching)
@@ -1217,12 +1355,13 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         content.collectionRows = retainingCollectionRowContent(
             content.collectionRows, previous: previousContent?.collectionRows ?? []
         )
-        content = applyingLoadMutations(to: content)
+        content = applyingLoadMutations(to: content, pending: pendingForSections)
         loadingRows = []
         rowFailures = loadFailures
         continueWatchingDiagnostic = loadContinueWatchingDiagnostic
         if content.isEmpty, accounts.isEmpty {
             await scheduleSnapshotClear().value
+            guard canLoadContent, generation == loadGeneration, currentVisibility() == visibility else { return }
         } else if hasNoMediaContent, !showLoadingState, !loadFailures.isEmpty, var previousContent {
             PlozzLog.boot("HomeVM.load KEEP-CACHED silent-empty vm=\(UInt(bitPattern: ObjectIdentifier(self).hashValue))")
             lastLoadedVisibility = visibility
@@ -1231,12 +1370,14 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
             // cannot be promoted to a current answer by this fallback.
             let publication = PerformanceDiagnostics.shared.begin(.homePublish)
             previousContent.continueWatching = content.continueWatching
+            previousContent = applyingLoadMutations(to: previousContent, pending: pendingForSections)
             previousContent.sectionIssues = content.sectionIssues
             state = .loaded(previousContent)
             publication?.finish(.succeeded)
             if diagnosticOutcome == .succeeded { diagnosticOutcome = .failed }
             hasReceivedLiveContent = hadLiveContent
             isShowingCachedSnapshot = false
+            notifyInitialLiveLoadSettledIfNeeded()
             return
         }
         hasReceivedLiveContent = loadFailures[.continueWatching] == nil || !content.continueWatching.isEmpty
@@ -1261,15 +1402,29 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         // content is cached — a transient empty aggregate (e.g. server briefly
         // unreachable) must not overwrite a good snapshot with nothing.
         if !content.isEmpty { saveSnapshot(content) }
+        notifyInitialLiveLoadSettledIfNeeded()
         PlozzLog.boot("HomeVM.load DONE vm=\(UInt(bitPattern: ObjectIdentifier(self).hashValue)) empty=\(content.isEmpty) merged=\(content.mergeLibraries) cw=\(content.continueWatching.count) latest=\(content.latest.count) wl=\(content.watchlist.count) libs=\(content.libraries.count) sections=\(content.librarySections.count)")
-        guard !Task.isCancelled else { return }
-
-        // Publish the playable rows to the App Group so the Top Shelf extension
-        // can render them while the app is closed. Tracked so teardown cancels it.
-        // Apply the same Home-visibility filter so a hidden library's items don't
-        // leak into Top Shelf. `content.latest` is the global Recently Added feed
-        // in both merged and unmerged mode, so Top Shelf is identical either way.
+        // The model accepted this load. Re-hosting Home can cancel the calling
+        // view task, but must not leave the shelf on the previous accepted row.
         publishCurrentContent()
+        if !trackerOnly, accounts.count > 1, !aggregator.historyOrigin.isEmpty, !liveHistoryPreviews.isEmpty,
+           let handler = mediaItemActionHandler as? any HistoryRemovalSyncHandling {
+            let previews = liveHistoryPreviews
+            historyRemovalTask = Task { [weak self, historyRemovalSync] in
+                await historyRemovalSync.reconcile(previews: previews, accounts: accounts, namespace: namespace,
+                                                   identitySources: identitySources, handler: handler) { [weak self] in
+                    guard let self else { return false }
+                    return !Task.isCancelled && canLoadContent && isSnapshotAccessAllowed()
+                        && loadGeneration == generation && currentVisibility() == visibility
+                }
+            }
+        }
+    }
+
+    private func notifyInitialLiveLoadSettledIfNeeded() {
+        guard !didNotifyInitialLiveLoadSettled else { return }
+        didNotifyInitialLiveLoadSettled = true
+        onInitialLiveLoadSettled()
     }
 
     private static func performanceMetrics(_ content: Content) -> PerformanceDiagnostics.Metrics {
@@ -1299,6 +1454,19 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         return .init(items: itemCount, rows: rowCount, credits: creditCount)
     }
 
+    /// A launch cache or a local prediction is not authorization to show a title outside the app.
+    public var confirmedContinueWatchingForExport: [MediaItem]? {
+        guard hasCompletedHomeLoad, !isInvalidated, isSnapshotAccessAllowed() else { return nil }
+        switch state {
+        case .loaded(let content):
+            return content.continueWatching.filter {
+                !serverConfirmedTargets.isDisjoint(with: Self.scopeKeys(of: $0))
+            }
+        case .empty: return []
+        default: return nil
+        }
+    }
+
     public func publishCurrentContent() {
         // The launch cache is per Plozz profile, not per effective server viewer.
         // It can seed Home, but it is never evidence for a system Home Screen export.
@@ -1311,9 +1479,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         }
         let visibility = currentVisibility()
         let isLibraryVisible: (String) -> Bool = { visibility.isVisible($0) }
-        let continueWatching = content.continueWatching.filter {
-            !serverConfirmedTargets.isDisjoint(with: Self.scopeKeys(of: $0))
-        }
+        guard let continueWatching = confirmedContinueWatchingForExport else { return }
         let latest = content.latest.filter { $0.isVisibleOnHome(isLibraryVisible: isLibraryVisible) }
         // Supersede any in-flight publish: the async per-item poster compositing
         // makes a publish take seconds, so two overlapping `load()`s would run two
@@ -1377,19 +1543,27 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
               generation == loadGeneration, currentVisibility() == visibility else { return }
         loadFailures = progress.failures
         loadContinueWatchingDiagnostic = progress.continueWatchingDiagnostic
+        if let sourceHistory = progress.sourceHistory {
+            lastSourceHistory = sourceHistory.mapValues { items in
+                mutationsDuringLoad.reduce(items) { applying($1, toContinueWatching: $0) }
+            }
+            historyVisibility = visibility
+        }
         let ready = Set(HomeRowKind.allCases).subtracting(progress.loadingRows)
         let newlyReady = ready.subtracting(publishedLoadRows)
         guard publishesProgress || newlyReady.contains(.continueWatching) else { return }
         var resume: [MediaItem]?
+        let needsPending = newlyReady.contains(.continueWatching) || (publishesProgress && visibility.usesIndividualHomeRows)
+        let pending = needsPending ? await pendingWatchMutations() : []
+        guard !Task.isCancelled, canLoadContent, generation == loadGeneration, currentVisibility() == visibility else { return }
         if newlyReady.contains(.continueWatching) {
-            let pending = await pendingWatchMutations()
             let recency = await recentlyAppliedRecency()
             guard !Task.isCancelled, canLoadContent,
                   generation == loadGeneration, currentVisibility() == visibility else { return }
             noteServerConfirmed(progress.content.continueWatching)
             resume = Self.reconcileContinueWatching(
                 progress.content.continueWatching, pending: pending, appliedRecency: recency,
-                carryForward: state.value?.continueWatching ?? [],
+                carryForward: trackerOnly ? [] : (state.value?.continueWatching ?? []),
                 serverConfirmed: serverConfirmedTargets
             )
             if let resume {
@@ -1402,7 +1576,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         var content = state.value ?? Content()
         if !publishesProgress {
             if let resume { content.continueWatching = resume }
-            content = applyingLoadMutations(to: content)
+            content = applyingLoadMutations(to: content, pending: pending)
             publishedLoadRows.insert(.continueWatching)
             rowFailures[.continueWatching] = progress.failures[.continueWatching]
             continueWatchingDiagnostic = progress.continueWatchingDiagnostic
@@ -1456,7 +1630,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
             }
             content.librarySections = retainingLibraryRowContent(planned, previous: content.librarySections)
         }
-        content = applyingLoadMutations(to: content)
+        content = applyingLoadMutations(to: content, pending: pending)
         publishedLoadRows.formUnion(ready)
         receivedLiveRows = Self.retainedReadyRows(
             receivedLiveRows.union(ready), content: content, failures: progress.failures, visibility: visibility
@@ -1534,10 +1708,12 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         _ mutation: MediaItemMutation, toContinueWatching items: [MediaItem]
     ) -> [MediaItem] {
         items.compactMap { item in
+            guard mutation.canUpdateHistory(of: item) else { return item }
             if mutation.targets(item),
                mutation.played == true || mutation.resumePosition == 0 {
                 return nil
             }
+            if mutation.preservesNextUp(item) { return item }
             return apply(mutation, to: item)
         }
     }
@@ -1561,8 +1737,19 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         }
     }
 
-    private func applyingLoadMutations(to content: Content) -> Content {
+    private func applyingLoadMutations(to content: Content, pending: [WatchMutation]) -> Content {
         var content = content
+        if pending.contains(where: { $0.clearResume && $0.played == nil }) {
+            let history = PendingHistory(pending)
+            for i in content.serverRows.indices where content.serverRows[i].definition.section.kind.isWatchHistory {
+                content.serverRows[i].items.removeAll(where: history.dismisses)
+            }
+            for i in content.librarySections.indices {
+                for j in content.librarySections[i].sections.indices where content.librarySections[i].sections[j].isWatchHistory {
+                    content.librarySections[i].sections[j].items.removeAll(where: history.dismisses)
+                }
+            }
+        }
         for mutation in mutationsDuringLoad {
             content.continueWatching = applying(mutation, toContinueWatching: content.continueWatching)
             content.latest = content.latest.map { apply(mutation, to: $0) }
@@ -1591,6 +1778,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         guard !Task.isCancelled, canLoadContent,
               generation == loadGeneration, currentVisibility() == visibility,
               accounts.contains(where: { $0.account.id == accountID }) else { return }
+        liveHistoryPreviews[accountID] = items
         let reconciled = Self.reconcileContinueWatching(
             items, pending: pending, appliedRecency: recency
         ).filter { $0.sourceAccountID == accountID }
@@ -1606,13 +1794,19 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// the title from the Watchlist row.
     public func applyWatchedState(_ mutation: MediaItemMutation) {
         recommendationContext.refresh()
+        var mutation = mutation
+        if let history = trackerWatchHistory, history.enabled {
+            guard let favorite = mutation.favorite else { return }
+            mutation = MediaItemMutation(itemIDs: mutation.itemIDs, scopedItemIDs: mutation.scopedItemIDs,
+                                         favorite: favorite, item: mutation.item.map(history.project), kind: mutation.kind)
+        }
         if mutation.refreshContinueWatching || mutation.refreshEpisodeCounts {
             if accounts.contains(where: { account in
                 mutation.itemIDs.contains {
                     mutation.matches(accountID: account.account.id, itemID: $0)
                 }
             }) {
-                schedulePlaybackReload()
+                scheduleHistoryReload()
             }
             return
         }
@@ -1640,10 +1834,13 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         // Removing the finished card isn't enough for a series: ask for its
         // successor now, even when playback started outside an empty Home.
         defer {
-            if completedEpisode { schedulePlaybackReload() }
+            if completedEpisode { scheduleHistoryReload() }
         }
         for (accountID, items) in detailResumeByAccount {
             detailResumeByAccount[accountID] = applying(mutation, toContinueWatching: items)
+        }
+        for (accountID, items) in lastSourceHistory {
+            lastSourceHistory[accountID] = applying(mutation, toContinueWatching: items)
         }
         guard case var .loaded(content) = state else {
             // There may be no card to update yet, but a completed episode still
@@ -1680,6 +1877,10 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         // row only need an in-place update; episode finishes also fetch Next Up.
         let isInProgressResume = (mutation.resumePosition ?? 0) > 0 && !(mutation.played ?? false)
         let alreadyOnHome = content.continueWatching.contains { mutation.targets($0) }
+        let changedPlaybackSource = isInProgressResume && content.continueWatching.contains { card in
+            guard card.usesPlaybackOriginForHistory, let source = mutation.item?.sourceAccountID else { return false }
+            return source != card.sourceAccountID && mutation.targets(card)
+        }
         // A title played for the first time has never been on this row, so there is
         // nothing to update in place. The card is right here on the mutation — the
         // player was holding it the whole time — so put it on the row now rather
@@ -1690,6 +1891,8 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         var placedCard = false
         if isInProgressResume, !alreadyOnHome, let played = mutation.item {
             var card = played
+            // A card retained by the player is not a current history-feed observation.
+            card.isServerWatchHistoryMember = false
             card.resumePosition = mutation.resumePosition
             card.playedPercentage = mutation.playedPercentage
             card.lastPlayedAt = Date()
@@ -1709,17 +1912,17 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
                 serverConfirmedTargets.remove(target)
             }
         }
-        if isInProgressResume && !alreadyOnHome {
+        if isInProgressResume && (!alreadyOnHome || changedPlaybackSource) {
             // Still refresh, so the placed card is reconciled with the server's own
             // view — cross-server sources, episode linkage, artwork it may know
             // better — once that view catches up.
-            schedulePlaybackReload()
+            scheduleHistoryReload()
         }
         ContinueWatchingDiagnostics.emit(ContinueWatchingDiagnostics.homeMutationLine(
             played: mutation.played,
             resumePosition: mutation.resumePosition,
             onRow: alreadyOnHome || placedCard,
-            reloadScheduled: completedEpisode || (isInProgressResume && !alreadyOnHome),
+            reloadScheduled: completedEpisode || changedPlaybackSource || (isInProgressResume && !alreadyOnHome),
             state: placedCard ? "loaded placed-card" : "loaded"
         ))
 
@@ -1730,13 +1933,15 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         // says nothing about position, while 0 says there is no longer one.
         let clearedResume = mutation.resumePosition == 0
         if mutation.played == true || clearedResume {
-            content.continueWatching.removeAll { mutation.targets($0) }
+            content.continueWatching.removeAll { mutation.canUpdateHistory(of: $0) && mutation.targets($0) }
             unconfirmedContinueWatchingIDs.subtract(
                 content.continueWatching.map(\.id)
             )
         } else if reflectsPlayback {
             let now = Date()
             let stamped = content.continueWatching.map { item -> MediaItem in
+                guard mutation.canUpdateHistory(of: item) else { return item }
+                if mutation.preservesNextUp(item) { return item }
                 var updated = apply(mutation, to: item)
                 if mutation.targets(item) {
                     updated.lastPlayedAt = now
@@ -1762,8 +1967,11 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
             // stamped to `now` would reshuffle it out from under the user. A stable
             // partition ("just watched" → top, everyone else in place) is the correct,
             // focus-preserving reorder.
-            let played = stamped.filter { mutation.targets($0) }
-            let rest = stamped.filter { !mutation.targets($0) }
+            func justPlayed(_ item: MediaItem) -> Bool {
+                mutation.canUpdateHistory(of: item) && mutation.targets(item) && !mutation.preservesNextUp(item)
+            }
+            let played = stamped.filter { justPlayed($0) }
+            let rest = stamped.filter { !justPlayed($0) }
             content.continueWatching = played + rest
         } else {
             content.continueWatching = content.continueWatching.map { apply(mutation, to: $0) }
@@ -1802,7 +2010,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         _ rows: [HomeServerRow], previous: [HomeServerRow]
     ) -> [HomeServerRow] {
         rows.map { row in
-            guard row.isLoading || row.failure != nil,
+            guard !(trackerOnly && row.definition.section.kind.isWatchHistory), row.isLoading || row.failure != nil,
                   let cached = previous.first(where: { $0.definition == row.definition }) else { return row }
             var row = row
             row.items = cached.items
@@ -1822,7 +2030,8 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
             let pending = group.loadingRows.union(group.failures.keys)
             let freshIDs = Set(group.sections.map(\.id))
             group.sections += previous.sections.filter {
-                pending.contains(LibraryHomeRowKind(rawValue: $0.id) ?? .hubs) && !freshIDs.contains($0.id)
+                !(trackerOnly && $0.isWatchHistory)
+                    && pending.contains(LibraryHomeRowKind(rawValue: $0.id) ?? .hubs) && !freshIDs.contains($0.id)
             }
             return group
         }
@@ -1832,7 +2041,8 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         _ rows: [HomeCollectionRow], previous: [HomeCollectionRow]
     ) -> [HomeCollectionRow] {
         rows.map { row in
-            guard row.items.isEmpty, row.isLoading || row.failure != nil,
+            guard !(trackerOnly && row.definition.sources.contains(where: \.isHistoryFeed)),
+                  row.items.isEmpty, row.isLoading || row.failure != nil,
                   let cached = previous.first(where: { $0.definition == row.definition }) else { return row }
             var row = row
             row.items = cached.items
@@ -1846,20 +2056,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     private func applying(_ mutation: MediaItemMutation, to rows: [HomeServerRow]) -> [HomeServerRow] {
         rows.map { row in
             var row = row
-            row.items = row.items.compactMap { item in
-                if row.definition.section.kind == .continueWatching, mutation.targets(item),
-                   mutation.played == true || mutation.resumePosition == 0 {
-                    return nil
-                }
-                if row.definition.section.kind == .nextUp, mutation.targets(item),
-                   mutation.played == true || (mutation.resumePosition ?? 0) > 0 {
-                    return nil
-                }
-                return apply(mutation, to: item)
-            }
-            if row.definition.section.kind == .continueWatching {
-                row.items = policy.curated(row.items)
-            }
+            row.items = applying(mutation, to: row.items, kind: row.definition.section.kind)
             return row
         }
     }
@@ -1881,18 +2078,24 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     }
 
     private func applying(_ mutation: MediaItemMutation, to section: LibrarySection) -> [MediaItem] {
-        let items: [MediaItem] = section.items.compactMap { item in
-            if section.id == "continueWatching", mutation.targets(item),
-               mutation.played == true || mutation.resumePosition == 0 {
-                return nil
-            }
-            if section.id == "nextUp", mutation.targets(item),
-               mutation.played == true || (mutation.resumePosition ?? 0) > 0 {
-                return nil
+        applying(mutation, to: section.items, kind: ServerHomeSection.Kind(rawValue: section.id))
+    }
+
+    private func applying(_ mutation: MediaItemMutation, to items: [MediaItem], kind: ServerHomeSection.Kind?) -> [MediaItem] {
+        if kind == .continueWatching {
+            return policy.curated(applying(mutation, toContinueWatching: items))
+        }
+        return items.compactMap { item in
+            if kind == .nextUp, mutation.targets(item) {
+                if mutation.dismissesWatchHistory || mutation.played == true { return nil }
+                if mutation.preservesNextUp(item) { return item }
+                if let position = mutation.resumePosition, position > 0,
+                   !item.isServerWatchHistoryMember || !ContinueWatchingPolicy.isBriefResume(position, duration: item.runtime) {
+                    return nil
+                }
             }
             return apply(mutation, to: item)
         }
-        return section.id == "continueWatching" ? policy.curated(items) : items
     }
 
     /// Re-resolves the durable alias-ordered Watchlist against already-loaded
@@ -2123,6 +2326,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// be written during the gesture. Coalescing to the last change also means a
     /// burst writes once instead of once per press.
     private func scheduleDurableWatchlistSave(_ content: Content) {
+        guard !trackerOnly, isHistoryCurrent else { return }
         durableWatchlistSaveGeneration &+= 1
         let localGeneration = durableWatchlistSaveGeneration
         let storeGeneration = Self.nextSnapshotPersistenceGeneration()
@@ -2162,17 +2366,25 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// (or by one whose enrichment added a resumable source ref afterwards) cannot
     /// repaint a stale playback position either.
     public func cachedHeroItems(for settings: HeroSettings, language: String = "en") -> [MediaItem]? {
-        guard settings.isActive, !cachedHeroIsInvalidated else { return nil }
+        guard !trackerOnly, !isInvalidated, isHistoryCurrent, isSnapshotAccessAllowed(), settings.isActive, !cachedHeroIsInvalidated else { return nil }
+        let isPreparing = needsLaunchPreparation
         let key = HeroConfigurationKey(settings: settings, language: language)
         let visibility = currentVisibility()
         let selectionKey = HeroLaunchSelectionKey(
             configuration: key, disabledLibraryKeys: visibility.disabledKeys
         )
-        if let selected = cachedHeroSelections[selectionKey] {
-            return selected.isEmpty ? nil : selected
+        if let selected = cachedHeroSelections[selectionKey],
+           selected.retention.map({ durableStore?.permits($0) == true }) ?? true {
+            return selected.items.isEmpty ? nil : selected.items
         }
+        let retention = durableStore?.retention(for: key)
+        if durableStore != nil, retention == nil { return nil }
         let stored: [MediaItem]
-        if let pool = contentStore.loadHeroCandidatePool(for: key) {
+        let pool: HeroFreshnessCandidatePool?
+        if let durableStore { pool = durableStore.heroPool(for: key, cacheOnly: true) }
+        else { pool = contentStore.loadHeroCandidatePool(for: key) }
+        if let pool {
+            if isPreparing, !heroExposureState.hasLoaded { return nil }
             let activeAccounts = Set(accounts.map(\.account.id))
             let rehydratedPool = pool.durable().mapItems { item in
                 let rehydrated = mediaItemActionHandler?.rehydratePersistedArtwork([item]).first ?? item
@@ -2210,7 +2422,10 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         } else {
             // Legacy blobs have no source provenance. Reordering them would
             // silently turn recency/Continue Watching into discovery.
-            guard let legacy = contentStore.loadHero(for: key) else { return nil }
+            let items: [MediaItem]?
+            if let durableStore { items = durableStore.heroItems(for: key, cacheOnly: true) }
+            else { items = contentStore.loadHero(for: key) }
+            guard let legacy = items else { return nil }
             stored = settings.sources == [.featured] ? legacy : legacy.filter {
                 $0.isVisibleOnHome(isLibraryVisible: visibility.isEnabled)
             }
@@ -2220,7 +2435,8 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         let rehydrated = mediaItemActionHandler?
             .rehydratePersistedArtwork(durable) ?? durable
         if cachedHeroSelections.count >= 8 { cachedHeroSelections.removeAll() }
-        cachedHeroSelections[selectionKey] = rehydrated
+        if let retention, durableStore?.permits(retention) != true { return nil }
+        cachedHeroSelections[selectionKey] = (rehydrated, retention)
         return rehydrated.isEmpty ? nil : rehydrated
     }
 
@@ -2275,14 +2491,44 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         if case let .loaded(content) = state { libraries = content.libraries } else { libraries = [] }
         return HomeRowBrowseFactory.make(
             row, accounts: accounts, visibility: visibility, libraries: libraries,
-            identitySources: identitySources, snapshotProvider: snapshot,
+            identitySources: identitySources, snapshotProvider: snapshot, pendingWatchMutations: pendingWatchMutations,
             recommendationScope: recommendationScope,
             homeSnapshot: { [weak self] kind in
                 guard let self else { throw AppError.notFound }
                 return try await self.contentSnapshot(for: kind, visibility: visibility)
             }
         ) { [weak self] in
-            self?.currentVisibility() == visibility
+            guard let self else { return false }
+            return !self.isInvalidated && self.isSnapshotAccessAllowed() && self.currentVisibility() == visibility
+        }
+    }
+
+    public func layoutSample(for id: HomeRowID, visibility: HomeLibraryVisibility) -> HomeRowLayoutSample? {
+        guard !isInvalidated, isSnapshotAccessAllowed(), currentVisibility() == visibility else { return nil }
+        if id.isUpcoming {
+            return .init(upcoming: homeReleases(for: state.value, visibility: visibility), including: visibility.upcomingCategories(for: id))
+        }
+        guard var content = state.value else { return nil }
+        // Only native media rows use this preview; don't evaluate unrelated custom feeds.
+        switch id {
+        case .global, .library, .server: break
+        default: return nil
+        }
+        content.collectionRows = []
+        var native = visibility
+        native.setHomeRowAppearance(.init(), for: id)
+        let rows = HomeRow.rows(for: content, isLibraryVisible: native.isEnabled)
+        guard let row = presentationRows(rows: rows, content: content, visibility: native).first(where: { $0.id == id })
+        else { return nil }
+        switch row.source {
+        case let .home(home):
+            return .init(items: Array(home.items.prefix(8)), nativeStyle: home.kind == .libraries || home.style == .landscape ? .landscape : .poster)
+        case let .library(library):
+            return .init(items: Array(library.section.items.prefix(8)), nativeStyle: library.cardStyle == .landscape ? .landscape : .poster)
+        case let .releases(releases):
+            return .init(releases: Array(releases.prefix(8)))
+        case .liveTV:
+            return nil
         }
     }
 
@@ -2293,7 +2539,9 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
               let content = state.value else { throw AppError.notFound }
         switch kind {
         case .continueWatching: return content.continueWatching
-        case .comingSoon: return upcoming.homeReleases.map(\.item)
+        case .comingSoon: return homeReleases(for: content, visibility: visibility).comingSoon.map(\.item)
+        case .upcoming: return homeReleases(for: content, visibility: visibility)
+                .releases(including: visibility.upcomingCategories(for: .global(.upcoming))).map(\.item)
         case .watchlist: return content.watchlist
         case .recentlyAdded:
             return HomeRecentlyAddedPolicy.items(
@@ -2359,14 +2607,19 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     }
 
     func recordHeroExposure(_ item: MediaItem, at date: Date) {
-        heroExposureState.history.record(item, at: date)
-        let history = heroExposureState.history
+        guard !isInvalidated, isSnapshotAccessAllowed() else { return }
+        let state = heroExposureState
+        state.history.record(item, at: date)
         let generation = Self.nextSnapshotPersistenceGeneration()
         heroExposurePersistenceGeneration = generation
         let store = contentStore
         heroExposurePersistenceTask = Task {
+            if !state.hasLoaded, let disk = store as? HomeContentStore {
+                let prior = await HomeContentPrewarmer.shared.exposureHistory(for: disk)
+                state.restoreIfNeeded(prior)
+            }
             await HomeSnapshotPersistence.shared.saveHeroExposureHistory(
-                history, generation: generation, to: store
+                state.history, generation: generation, to: store
             )
         }
     }
@@ -2385,7 +2638,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         preservingUnseen: Bool = false,
         language: String = "en"
     ) {
-        guard settings.isActive else { return }
+        guard !trackerOnly, isHistoryCurrent, settings.isActive else { return }
         let durable = pool.durable()
         guard !durable.isEmpty else { return }
         let generation = Self.nextSnapshotPersistenceGeneration()
@@ -2405,7 +2658,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     }
 
     public func cacheHeroItems(_ items: [MediaItem], for settings: HeroSettings, language: String = "en") {
-        guard settings.isActive, !items.isEmpty else { return }
+        guard !trackerOnly, isHistoryCurrent, settings.isActive, !items.isEmpty else { return }
         let generation = Self.nextSnapshotPersistenceGeneration()
         heroPersistenceGeneration = generation
         let store = contentStore
@@ -2425,6 +2678,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// set — otherwise a failed refresh would erase a good snapshot — so running
     /// out of content needs to say so explicitly rather than by omission.
     public func clearCachedHeroItems() {
+        guard !trackerOnly, isHistoryCurrent else { return }
         let generation = Self.nextSnapshotPersistenceGeneration()
         heroPersistenceGeneration = generation
         cachedHeroIsInvalidated = true
@@ -2494,9 +2748,8 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// persistence wins. Keeping them out of the snapshot is what bounds it.
     private var unconfirmedContinueWatchingIDs: Set<String> = []
 
-    /// Coalesces playback-driven refreshes without losing a completion that
-    /// arrives after the current fetch started.
-    private var playbackReloadInFlight = false
+    /// Coalesces requests without losing history changes that arrive during a fetch.
+    private var historyReloadInFlight = false
 
     /// The scope keys a mutation addresses. `scopedItemIDs` already carries the
     /// exact `(account, item)` pairs the fan-out targeted; the played card
@@ -2522,6 +2775,14 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         return keys
     }
 
+    nonisolated private static func historyKeys(of item: MediaItem) -> Set<String> {
+        if item.usesPlaybackOriginForHistory, let account = item.sourceAccountID {
+            return [account + "\u{1}" + item.id]
+        }
+
+        return scopeKeys(of: item)
+    }
+
     /// Persists the launch snapshot with predictions stripped out.
     ///
     /// What is on screen and what is worth repainting next launch are different
@@ -2529,7 +2790,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
     /// reason to expect it; it is not something to repaint from disk days later,
     /// when the reason has long since expired and no server ever agreed.
     private func saveSnapshot(_ content: Content) {
-        guard !isLoading || loadingRows.isEmpty else { return }
+        guard !trackerOnly, isHistoryCurrent, !isLoading || loadingRows.isEmpty else { return }
         durableWatchlistSaveGeneration &+= 1
         let storeGeneration = Self.nextSnapshotPersistenceGeneration()
         durableWatchlistSaveTask?.cancel()
@@ -2575,16 +2836,16 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
 
     /// Fetches Next Up and confirmed episode counts, or reconciles a newly placed
     /// resume card. Existing rows remain visible throughout.
-    private func schedulePlaybackReload() {
-        guard !playbackReloadInFlight else {
+    private func scheduleHistoryReload() {
+        guard !historyReloadInFlight else {
             if isLoading { wantsReloadAfterCurrent = true }
             return
         }
-        playbackReloadInFlight = true
+        historyReloadInFlight = true
         Task { [weak self] in
             guard let self else { return }
             await self.load(showLoadingState: false)
-            self.playbackReloadInFlight = false
+            self.historyReloadInFlight = false
         }
     }
 
@@ -2843,23 +3104,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
             return items.filter(ContinueWatchingPolicy.admits)
         }
 
-        func targetKey(_ accountID: String, _ itemID: String) -> String { accountID + "\u{1}" + itemID }
-        let pendingByTarget: [String: [WatchMutation]] = pending.reduce(into: [:]) { acc, m in
-            for t in m.effectiveOptimisticTargets { acc[targetKey(t.accountID, t.itemID), default: []].append(m) }
-        }
-
-        func newestMatch(for item: MediaItem) -> WatchMutation? {
-            var keys = Set(item.sources.map { targetKey($0.accountID, $0.itemID) })
-            if let account = item.sourceAccountID { keys.insert(targetKey(account, item.id)) }
-            guard !keys.isEmpty else { return nil }
-            var best: WatchMutation?
-            for key in keys {
-                for m in pendingByTarget[key] ?? [] where best == nil || m.capturedAt > best!.capturedAt {
-                    best = m
-                }
-            }
-            return best
-        }
+        let history = PendingHistory(pending)
 
         let candidates = items + carriedForward(
             carryForward,
@@ -2879,15 +3124,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
             let item = appliedRecency.isEmpty
                 ? rawItem
                 : clampInflatedRecency(rawItem, appliedRecency: appliedRecency, now: now, clampFreshness: clampFreshness)
-            guard let m = newestMatch(for: item) else { overlaid.append(item); continue }
-            // Ignore a pending write the server has already superseded with a newer play.
-            let observedReset = m.clearResume
-                && hasObservedPlayback(item, in: m)
-            guard m.capturedAt >= (item.lastPlayedAt ?? .distantPast) || observedReset else {
-                overlaid.append(item)
-                continue
-            }
-
+            guard let m = history.current(for: item) else { overlaid.append(item); continue }
             if m.played == true || m.clearResume || m.resumePosition == 0 {
                 // Finished, reset or dismissed: the stale resume must not return.
                 continue
@@ -2897,12 +3134,16 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
                 overlaid.append(item)
                 continue
             }
+            if ContinueWatchingPolicy.preservesSuggestion(item, afterResume: resume) {
+                overlaid.append(item)
+                continue
+            }
             var updated = item
             updated.lastPlayedAt = m.capturedAt
             updated.resumePosition = resume
-            let targetKeys = Set(m.targets.map { targetKey($0.accountID, $0.itemID) })
+            let targetKeys = Set(m.targets.map { $0.accountID + "\u{1}" + $0.itemID })
             updated.sources = updated.sources.map { ref in
-                guard targetKeys.contains(targetKey(ref.accountID, ref.itemID)) else { return ref }
+                guard targetKeys.contains(ref.accountID + "\u{1}" + ref.itemID) else { return ref }
                 var r = ref
                 if (r.lastPlayedAt ?? .distantPast) < m.capturedAt { r.lastPlayedAt = m.capturedAt }
                 r.resumePosition = resume
@@ -2913,20 +3154,31 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         return HomeAggregator.sortedByRecency(overlaid.filter(ContinueWatchingPolicy.admits))
     }
 
-    private nonisolated static func hasObservedPlayback(_ item: MediaItem, in mutation: WatchMutation) -> Bool {
-        if item.sources.isEmpty {
-            guard let account = item.sourceAccountID,
-                  let observed = mutation.observedLastPlayedAt["\(account):\(item.id)"] else { return false }
-            return (item.lastPlayedAt ?? .distantPast) <= observed
+    struct PendingHistory {
+        private let newest: [String: WatchMutation]
+
+        init(_ pending: [WatchMutation]) {
+            newest = pending.reduce(into: [:]) { result, mutation in
+                for target in mutation.effectiveOptimisticTargets {
+                    let key = target.accountID + "\u{1}" + target.itemID
+                    if let prior = result[key], prior.capturedAt >= mutation.capturedAt { continue }
+                    result[key] = mutation
+                }
+            }
         }
-        var latestObserved = mutation.capturedAt
-        for source in item.sources {
-            guard let playedAt = source.lastPlayedAt else { continue }
-            let observed = mutation.observedLastPlayedAt["\(source.accountID):\(source.itemID)"] ?? mutation.capturedAt
-            guard playedAt <= max(mutation.capturedAt, observed) else { return false }
-            latestObserved = max(latestObserved, playedAt)
+
+        func current(for item: MediaItem) -> WatchMutation? {
+            guard !newest.isEmpty else { return nil }
+            let best = HomeViewModel.historyKeys(of: item).compactMap { newest[$0] }.max { $0.capturedAt < $1.capturedAt }
+            guard let best, best.capturedAt >= (item.lastPlayedAt ?? .distantPast)
+                    || (best.clearResume && best.playbackObservation.includes(item)) else { return nil }
+            return best
         }
-        return (item.lastPlayedAt ?? .distantPast) <= latestObserved
+
+        func dismisses(_ item: MediaItem) -> Bool {
+            guard let intent = current(for: item) else { return false }
+            return intent.clearResume && intent.played == nil
+        }
     }
 
     /// Cards on screen that the fresh feed left out, kept only while a write for
@@ -2973,14 +3225,15 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
             // Only ever carry something genuinely in progress. A finish is supposed
             // to leave the row, so its absence is the intended outcome.
             guard (candidate.resumePosition ?? 0) > 0 else { continue }
-            var keys = Set(candidate.sources.map { scopeKey($0.accountID, $0.itemID) })
-            if let account = candidate.sourceAccountID { keys.insert(scopeKey(account, candidate.id)) }
+            let keys = historyKeys(of: candidate)
             guard !keys.isDisjoint(with: queued) || !keys.isDisjoint(with: recentlyWritten) else { continue }
             guard keys.isDisjoint(with: present) else { continue }
             // The server already acknowledged this write once. Its absence now is an
             // answer, not a lag, and it outranks anything we predicted.
             guard keys.isDisjoint(with: serverConfirmed) else { continue }
-            carried.append(candidate)
+            var prediction = candidate
+            prediction.isServerWatchHistoryMember = false
+            carried.append(prediction)
         }
         if !carried.isEmpty {
             ContinueWatchingDiagnostics.emit(ContinueWatchingDiagnostics.carryForwardLine(
@@ -3065,7 +3318,7 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         }
 
         var updated = item
-        if !updated.sources.isEmpty {
+        if !updated.sources.isEmpty, !item.usesPlaybackOriginForHistory {
             var didClamp = false
             updated.sources = updated.sources.map { ref in
                 guard let capturedAt = freshCapture(ref.accountID, ref.itemID),
@@ -3146,21 +3399,31 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
         guard canLoadContent else { return }
         reenrichGeneration &+= 1
         let generation = reenrichGeneration
+        let accounts = self.accounts
         let serverInfoMap = accounts.sourceServerInfo()
         let sources = identitySources
+        let namespace = profileNamespace
+        let trackerOnly = self.trackerOnly
+        let usesOrigin = !trackerOnly && accounts.count > 1
 
         while !Task.isCancelled, canLoadContent, generation == reenrichGeneration {
             guard case let .loaded(current) = state else { return }
             let revision = stateRevision
+            let history = historyVisibility == currentVisibility() ? lastSourceHistory : [:]
             // Identity graph traversal and title normalization can take seconds
             // for a large library. Only the final publication belongs on MainActor.
             let merge = Task.detached(priority: .utility) { () -> Content? in
                 let resolve: (String) -> SourceServerInfo? = { serverInfoMap[$0] }
                 var updated = current
                 guard !Task.isCancelled else { return nil }
-                updated.continueWatching = MediaItemMerger.merge(
-                    current.continueWatching, serverInfo: resolve, identitySources: sources
-                ).filter(ContinueWatchingPolicy.admits)
+                let origin = usesOrigin
+                    ? ContinueWatchingOrigin(namespace: namespace, accounts: accounts) : ContinueWatchingOrigin()
+                updated.continueWatching = HomeAggregator.mergedHistory(
+                    current.continueWatching, origin: origin, serverInfo: resolve,
+                    identitySources: { trackerOnly ? [] : sources($0) },
+                    previousContributors: !origin.isEmpty && !history.isEmpty
+                        ? accounts.flatMap { history[$0.account.id] ?? [] } : nil
+                )
                 guard !Task.isCancelled else { return nil }
                 updated.latest = MediaItemMerger.merge(
                     current.latest, serverInfo: resolve, identitySources: sources
@@ -3207,6 +3470,9 @@ public final class HomeViewModel: HomeContentSnapshotProviding {
             guard !Task.isCancelled, let self else { return }
             await self.reenrich()
             guard !Task.isCancelled else { return }
+            if self.trackerOnly, self.trackerWatchHistory?.observations.isEmpty == false {
+                self.scheduleHistoryReload()
+            }
             onSettled()
         }
     }

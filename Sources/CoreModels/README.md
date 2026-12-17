@@ -146,6 +146,14 @@ checks, not an atomic transaction with either remote service.
   temporary-cache usage and the engine's effective playback-safe budget.
 - `PlaybackSettings.identifySongs` (#351) is a profile preference, on by
   default; payloads written before it existed decode as on.
+- `PlaybackSettings.cinemaPreviews` travels in the same profile playback
+  payload, including transfer and sync. Missing or unrecognized preview
+  settings leave previews off without resetting other playback choices.
+  `CinemaPreviewSettings` bounds the count on decode, edits and source changes:
+  1–5 for Automatic and Plozz, 0–5 for Plex in Server only (zero requests the
+  pre-roll only). Jellyfin and Emby determine their own count. The profile's
+  `LibraryContentLayout` uses `AggregatedLibrary.key` for Plozz trailer picks,
+  independently of the order and visibility of shortcuts in navigation.
 - `LosslessAudioSettingsStore` defaults on and remains device-local across
   profile changes and transfers. The audio bridge reads it for each new load;
   missing source-channel metadata does not downgrade the chosen output mode.
@@ -176,6 +184,11 @@ checks, not an atomic transaction with either remote service.
   The existing text snapshot API remains capped at 64 KiB. These local cache
   files are not added to automatic uploads or the structured manual export.
 - Shared decode/encode helpers: `JSONDecoder.plozz`, `JSONEncoder.plozz`.
+- `HTMLText` strips biography markup and decodes supported entities once;
+  an escaped ampersand cannot start another decoding pass.
+- `overviewMarkdown` renders paired `<i>` and `<em>` in provider synopses as
+  emphasis while preserving Markdown links. `overviewWithoutLinks` retains
+  emphasis on TV without adding interactive links.
 - `SearchDiagnosticJournal` retains consent-scoped per-source search outcomes and
   typed request/page evidence for manual reports, separately from general
   performance timings. It holds no query or account content and clears on opt-out;
@@ -270,9 +283,26 @@ checks, not an atomic transaction with either remote service.
   `HomeRowPage.totalCountHint` and observed terminal pages constrain speculation
   but never override actual continuation, including after server page caps or
   visibility filtering. Changed strides drain and discard noncontiguous
-  lookahead before resuming at the actual offset. Home feeds retain sequential
-  60-item requests and ordinary browsing retains its small adaptive pages. Failure or cancellation
+  lookahead before resuming at the actual offset. Home feeds use sequential
+  60-item requests except when a pinned Plex shelf supplies a total and stable
+  offsets; it can use the same three-request budget. Ordinary browsing retains
+  its small adaptive pages. Failure or cancellation
   never commits a partial sorted inventory.
+  Expanded global Recently Added stays on the provider's native shelf. Plex
+  advances `/library/recentlyAdded` by raw container offsets before filtering.
+  Jellyfin and Emby expose a grouped, limit-only `/Items/Latest`: the loader
+  widens each full shelf geometrically, with up to four libraries in flight.
+  It deduplicates the final responses in library order rather than joining slices
+  from differently grouped responses. A short native
+  shelf is not replaced with a catalog sorted by series creation date. Other
+  providers retain their existing Home page and watch-state contracts.
+  A sorted or filtered library Recently Added row can also pin a native inventory
+  to the current loader session. The editor and opened grid keep bounded and
+  expanded traversals separate, even when the bounded feed has reached its end.
+  Subsequent explicit sorts and filters reuse the expanded inventory. A failed
+  lookahead page past the confirmed end does not invalidate a row. Required-page
+  failures, cancellation, and account-wide denials still stop traversal. Home shares
+  the inventory across saved rows for one refresh, never across accounts or profiles.
 
 ## Public surface, at a glance
 
@@ -287,8 +317,8 @@ is evaluated as HDR10 under the adapter's base-layer policy; other Dolby Vision
 base layers require explicit compatibility metadata. No extra points promise
 FEL reconstruction, height-channel conversion or lossless passthrough.
 This is a metadata estimate, not a playback/performance or display-format test.
-Remembered/explicit choices, source locality/provider precedence, displayed
-file-size ordering and provider negotiation remain independent and unchanged.
+Remembered/explicit choices, source locality/provider precedence, provider
+version order and playback negotiation are independent of this recommendation.
 
 Technical badges use the same stream classifier for detail heroes, version
 pickers, and cached share facts. Confirmed Dolby Vision compatibility is one

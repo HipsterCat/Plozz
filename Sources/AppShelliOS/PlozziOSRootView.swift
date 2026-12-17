@@ -22,8 +22,21 @@ extension EnvironmentValues {
 }
 
 @MainActor
-private enum PlozziOSProcessComposition {
-    static let appModel = PlozziOSAppModel()
+enum PlozziOSProcessComposition {
+    static let appModel = LazyViewState<PlozziOSAppModel>()
+}
+
+extension PlozziOSAppModel: SiriVideoCatalogSource {
+    var siriVideoSession: SiriVideoCatalog.Session? {
+        let accounts = accountsProviders.resolvedActiveAccounts
+        guard allowsHomeContentAccess, !isOfflineMode, !accounts.isEmpty,
+              plexHomeUsers.plexReauthentication == nil, plexHomeUsers.pendingPlexUserSelection == nil,
+              Set(accounts.map(\.account.id)) == Set(accountsProviders.activeAccountIDs(forProfile: profiles.activeProfileID))
+        else { return nil }
+        return .init(profile: profiles.activeProfileID,
+                     authorization: navigationLibrariesScopeKey + "|" + accountsProviders.liveTVAuthorizationID,
+                     accounts: accounts, disabledLibraries: settings.homeVisibility.visibility.disabledKeys, index: identityIndex)
+    }
 }
 
 public struct PlozziOSRootView: View {
@@ -49,12 +62,18 @@ public struct PlozziOSRootView: View {
     /// Owned here rather than in the tab shell so `receivePairingURL` can see
     /// whether it is up before asking for another sheet.
     @State private var showingProfileSwitcher = false
+    @State private var profileSwitcherOnScreen = false
+    @State private var profileAccessGateOnScreen = false
     @State private var isSelectingLaunchProfile = false
     @State private var homeEntrance: PlozziOSProfileHomeEntrance?
     @State private var pickerRevision = 0
     /// A pairing link that arrived while a sheet was open — see
     /// `receivePairingURL`.
     @State private var deferredPairingURL: URL?
+    @State private var mediaLinks = PlozziOSMediaLinkInbox()
+    @State private var pendingWidgetTap: URL?
+    @State private var presentedMediaLink: PlozziOSMediaLinkRequest?
+    @State private var checkedStartupNotes = false
     @State private var downloadNotifications = PlozziOSDownloadNotificationNavigation.shared
     @State private var notificationDismissals: Set<NotificationPresentation> = []
     /// A synced server the user tapped "Set Up" on, used to pre-fill the Add Server
@@ -82,8 +101,10 @@ public struct PlozziOSRootView: View {
     @State private var settingsShellIdentity: (profileID: String, value: String)?
     private var releaseNotes: ReleaseNotesModel { .shared }
 
-    public init() {
-        _appModel = State(initialValue: PlozziOSProcessComposition.appModel)
+    public init(profiles: ProfilesModel) {
+        _appModel = State(initialValue: PlozziOSProcessComposition.appModel.value {
+            PlozziOSAppModel(profilesModel: profiles)
+        })
     }
 
     init(appModel: PlozziOSAppModel, homeViewModelBox: LazyViewState<HomeViewModel>? = nil) {
@@ -163,9 +184,53 @@ public struct PlozziOSRootView: View {
         ) { _, ready in
             if ready { appModel.continueManualICloudSetupIfReady() }
         }
+        .onChange(of: widgetScope, initial: true) { _, scope in
+            appModel.homeWidgets.authorize(scope)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            appModel.homeWidgets.authorize(widgetScope)
+        }
+        .task(id: widgetTapResolution) {
+            guard let tap = pendingWidgetTap, let scope = widgetScope, mediaLinkContext.ready else { return }
+            guard tap.path == "/\(scope)" else { pendingWidgetTap = nil; return }
+            let snapshot = await Task.detached(priority: .userInitiated) { HomeWidgetStore.load() }.value
+            guard !Task.isCancelled, widgetScope == scope, pendingWidgetTap == tap,
+                  let snapshot, snapshot.scope == scope else { return }
+            pendingWidgetTap = nil
+            switch snapshot.route(for: tap, authorizedScope: scope) {
+            case .upcoming(let id):
+                appModel.homeWidgets.selection = .init(id: id, scope: scope)
+            case .watching(let url):
+                if let link = MediaDeepLink.parse(url) {
+                    mediaLinks.receive(link, context: mediaLinkContext)
+                    updateMediaLinkPresentation()
+                }
+            case nil: break
+            }
+        }
         .onOpenURL { url in
+            if url.scheme == "plozz", url.host == "widget" {
+                pendingWidgetTap = url
+                return
+            }
+            pendingWidgetTap = nil
             if ExternalPlaybackRuntime.shared.receive(url) { return }
+            if let link = MediaDeepLink.parse(url) {
+                mediaLinks.receive(link, context: mediaLinkContext)
+                updateMediaLinkPresentation()
+                return
+            }
+            if MediaDeepLink.hasReservedRoute(url) { return }
             receivePairingURL(url)
+        }
+        .onChange(of: mediaLinks.hasPending || presentedMediaLink != nil ? mediaLinkContext : nil) { _, context in
+            if context != nil { updateMediaLinkPresentation() }
+        }
+        .onAppear { SiriVideoCatalog.shared.source = appModel }
+        .receiveVideoActions(profile: appModel.profiles.activeProfileID,
+                             ready: mediaLinkContext.scope != nil && mediaLinkContext.ready && !appModel.isOfflineMode) { link in
+            mediaLinks.receive(link, context: mediaLinkContext)
+            updateMediaLinkPresentation()
         }
         .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
             if let url = activity.webpageURL {
@@ -217,6 +282,11 @@ public struct PlozziOSRootView: View {
                     homeEntrance: homeEntrance,
                     onHomeEntranceReady: finishHomeEntrance,
                     deferredPairingURL: $deferredPairingURL,
+                    presentedMediaLink: $presentedMediaLink,
+                    mediaLinkIsCurrent: { request in
+                        let context = mediaLinkContext
+                        return presentedMediaLink?.id == request.id && context.scope == request.scope && context.ready
+                    },
                     onNotificationPresentationDismissed: { notificationDismissals.remove($0) },
                     systemColorScheme: systemColorScheme
                 )
@@ -234,6 +304,10 @@ public struct PlozziOSRootView: View {
             showAddServer()
         }))
         .environment(\.managedProviderSetupRouter, providerSetupRouter)
+        .environment(\.profileUnlockAccount, { error in
+            guard appModel.isLiveTVProfileAuthorized, !appModel.managementRequiresParentalPIN else { return nil }
+            return appModel.accountsProviders.profileUnlockAccount(for: error)
+        })
         .background { downloadSelectionPresenter }
         .onChange(of: appModel.isActiveProfileAuthorized) { _, authorized in
             if !authorized { appModel.pendingDownloadSelection = nil }
@@ -254,7 +328,7 @@ public struct PlozziOSRootView: View {
             ).presentationSizing(.page)
         }
         .plozzSheet(item: $providerSetupRouter.reauthenticationAccount) { account in
-            PlozziOSAccountReauthenticationView(appModel: appModel, account: account)
+            PlozziOSAccountReauthenticationView(appModel: appModel, account: account, profilePINOnly: providerSetupRouter.profilePINOnly)
                 .presentationSizing(.page)
         }
         .onChange(of: appModel.profiles.activeProfileID) { _, _ in
@@ -268,29 +342,6 @@ public struct PlozziOSRootView: View {
             providerSetupRouter.request = nil
             showAddServer()
         }
-        // One opaque cover for profile PIN then Plex PIN. Separate presentations
-        // briefly exposed the tab shell between them.
-        .plozzFullScreenCover(isPresented: profileAccessGateBinding) {
-            PlozziOSProfileAccessGateView(
-                appModel: appModel, onCancel: downloadNotifications.cancelPending
-            )
-        }
-        // Setup that was abandoned part-way — quit mid-flow, or arrived over sync
-        // from a device where it was never finished. The gate is persisted, so a
-        // profile left behind it never imports a watchlist at all; resuming asks
-        // the question that was never answered.
-        //
-        // Settings-origin creation dismisses Settings before activating the
-        // profile, so its rebuilt shell presents setup here. Resumed setup while
-        // Settings remains visible belongs to that sheet instead.
-        .plozzFullScreenCover(isPresented: Binding(
-            get: { appModel.isPresentingProfileOnboarding(from: .launch) },
-            set: { if !$0 { appModel.cancelProfileOnboarding() } }
-        )) {
-            PlozziOSProfileOnboardingCover(appModel: appModel)
-                .interactiveDismissDisabled(appModel.initialSetupRestoration.isManualSetupPending)
-        }
-        .task { appModel.resumeProfileOnboardingIfNeeded() }
         .liveChannelSystemOverlays()
         .onAppear { PlozziOSScreenshotSeed.applyIfRequested(to: appModel) }
         .background(PlozziOSCrashScreenObserver(controller: appModel.crashReportingController))
@@ -404,11 +455,21 @@ public struct PlozziOSRootView: View {
         // Libraries owns the same question while Settings is presented.
         .modifier(PlozziOSServerIdentityPresenter(
             appModel: appModel, isEnabled: !appModel.isSettingsPresented
+                && providerSetupRouter.reauthenticationAccount == nil
                 && !showingProfileSwitcher && !showsLaunchProfilePicker && !showingAddServer
         ))
         // Outside the profile-scoped identity, inside its shared environment:
         // changing accounts must not tear down the surface collecting their PIN.
+        .plozzFullScreenCover(isPresented: profileAccessGateBinding, onDismiss: {
+            profileAccessGateOnScreen = false
+        }) {
+            PlozziOSProfileAccessGateView(
+                appModel: appModel, onCancel: downloadNotifications.cancelPending
+            )
+            .onAppear { profileAccessGateOnScreen = true }
+        }
         .plozzFullScreenCover(isPresented: $showingProfileSwitcher, onDismiss: {
+            profileSwitcherOnScreen = false
             consumeDeferredPairingURL()
             notificationDismissals.remove(.profileSwitcher)
         }) {
@@ -424,6 +485,22 @@ public struct PlozziOSRootView: View {
             // Keep the normal Home attached under UIKit's cover; the picker
             // paints its own opaque background, including during PIN checks.
             .presentationBackground(.clear)
+            .onAppear { profileSwitcherOnScreen = true }
+        }
+        // Keep Libraries off the picker (and out of the re-keyed tab shell) until
+        // the picker has finished verifying this viewer and its cover has dismissed.
+        .plozzFullScreenCover(isPresented: Binding(
+            get: {
+                !showsLaunchProfilePicker && !showingProfileSwitcher && !profileSwitcherOnScreen && !profileAccessGateOnScreen
+                    && appModel.isPresentingProfileOnboarding(from: .launch)
+            },
+            set: { if !$0 && appModel.isPresentingProfileOnboarding(from: .launch) { appModel.cancelProfileOnboarding() } }
+        )) {
+            PlozziOSProfileOnboardingCover(appModel: appModel)
+                .interactiveDismissDisabled(appModel.initialSetupRestoration.isManualSetupPending)
+        }
+        .task(id: appModel.plexHomeUsers.pendingPlexPINRequest?.id) {
+            appModel.resumeProfileOnboardingIfNeeded()
         }
         .task(id: homeEntrance?.id) {
             guard let request = homeEntrance else { return }
@@ -566,6 +643,7 @@ public struct PlozziOSRootView: View {
         .environment(appModel.settings.navigation)
         .environment(appModel.settings.homeVisibility)
         .environment(appModel.guidePreparation)
+        .environment(appModel.liveTVAlternateAddresses)
         .background { PlozziOSMusicLifecycle(appModel: appModel) }
         .environment(heroTrailerController)
         .themeMusicScope(
@@ -614,12 +692,7 @@ public struct PlozziOSRootView: View {
         .plozzSheet(
             item: plexUserSelectionBinding
         ) { selection in
-            PlozziOSPlexUserSelectionView(
-                appModel: appModel,
-                selection: selection,
-                onImportAll: appModel.importPlexHomeProfilesDuringOnboarding,
-                onSelect: appModel.selectPlexUserDuringOnboarding
-            )
+            PlozziOSPlexUserSelectionView(appModel: appModel, selection: selection)
         }
         .plozzSheet(
             item: librarySelectionBinding
@@ -642,6 +715,7 @@ public struct PlozziOSRootView: View {
         .task(id: releaseNotesStartupReady) {
             if releaseNotesStartupReady {
                 releaseNotes.prepareForStartup()
+                checkedStartupNotes = true
             }
         }
         .plozzSheet(
@@ -719,6 +793,42 @@ public struct PlozziOSRootView: View {
         setupPresentationReady && appModel.pendingSyncSetupOffer == nil
     }
 
+    private var widgetScope: String? {
+        showingProfileSwitcher || showsLaunchProfilePicker ? nil : appModel.homeWidgetScope
+    }
+
+    private struct WidgetTapResolution: Equatable {
+        let url: URL
+        let scope: String?
+        let revision: UInt64
+        let ready: Bool
+    }
+
+    private var widgetTapResolution: WidgetTapResolution? {
+        pendingWidgetTap.map { .init(url: $0, scope: widgetScope, revision: appModel.homeWidgets.revision, ready: mediaLinkContext.ready) }
+    }
+
+    private var mediaLinkContext: PlozziOSMediaLinkInbox.Context {
+        let viewer = appModel.allowsHomeContentAccess ? appModel.profiles.activeProfileID : nil
+        let scope: PlozziOSMediaLinkRequest.Scope? = viewer != nil && !appModel.accountsProviders.resolvedActiveAccounts.isEmpty
+            ? .init(authorization: appModel.accountsProviders.liveTVAuthorizationID,
+                    identity: appModel.navigationLibrariesScopeKey,
+                    hiddenLibraries: appModel.settings.homeVisibility.visibility.disabledKeys)
+            : nil
+        let ready = setupPresentationReady && !appModel.isSettingsPresented
+            && !needsDiagnosticConsent && !appModel.syncSetup.needsOnboardingChoice
+            && appModel.initialSetupRestoration.phase == .hidden && appModel.pendingSyncSetupOffer == nil
+            && checkedStartupNotes && !releaseNotes.hasPendingStartupNotes && homeEntrance == nil
+            && appModel.plexHomeUsers.pendingPlexUserSelection == nil && providerSetupRouter.reauthenticationAccount == nil
+        return .init(viewer: viewer, scope: scope, ready: ready)
+    }
+
+    private func updateMediaLinkPresentation() {
+        let context = mediaLinkContext
+        if !context.ready || presentedMediaLink?.scope != context.scope { presentedMediaLink = nil }
+        if let request = mediaLinks.take(in: context) { presentedMediaLink = request }
+    }
+
     private var setupPresentationReady: Bool {
         appModel.canEnterApp
             && !appModel.pendingStandaloneLiveTVEntry
@@ -786,7 +896,7 @@ public struct PlozziOSRootView: View {
                 // Suppressed during first run: the flow cover renders this step
                 // inline, so presenting it here too would stack a sheet on the
                 // cover (and reintroduce the dismiss-to-Home hand-off).
-                showingSettings || appModel.pendingFirstRunStep != nil
+                showingSettings || appModel.pendingFirstRunStep != nil || appModel.profileSetupOwnsSourcePresentation
                     ? nil
                     : appModel.plexHomeUsers.pendingPlexUserSelection
             },
@@ -806,7 +916,7 @@ public struct PlozziOSRootView: View {
                 if appModel.lockedSwitch != nil { return true }
                 if appModel.parentalSwitch != nil { return true }
                 guard !showingSettings,
-                      appModel.profileOnboardingStep != .libraries
+                      !appModel.profileSetupOwnsSourcePresentation
                 else { return false }
                 return appModel.plexPINRequestForAppPresentation != nil
             },
@@ -827,7 +937,7 @@ public struct PlozziOSRootView: View {
             get: {
                 // Same as the Plex-user step: inline during first run, its own
                 // sheet when adding a server later.
-                showingSettings || appModel.pendingFirstRunStep != nil
+                showingSettings || appModel.pendingFirstRunStep != nil || appModel.profileSetupOwnsSourcePresentation
                     ? nil
                     : appModel.pendingLibrarySelection
             },
@@ -1011,6 +1121,7 @@ private struct PlozziOSScenePhaseEffects: View {
             .onChange(of: scenePhase, initial: true) { _, newPhase in
                 if newPhase == .active {
                     appModel.accountsProviders.retryUnconfirmedCredentials()
+                    appModel.accountsProviders.refreshProfilePhotos()
                     appModel.syncCloudOnForeground()
                 }
             }
@@ -1032,7 +1143,6 @@ enum PlozziOSDestination: Identifiable, Hashable {
     case home
     case watchlist
     case upcoming
-    case discover
     case liveTV
     case downloads
     case music
@@ -1048,7 +1158,6 @@ enum PlozziOSDestination: Identifiable, Hashable {
         case .home: "home"
         case .watchlist: "watchlist"
         case .upcoming: "upcoming"
-        case .discover: "discover"
         case .liveTV: "liveTV"
         case .downloads: "downloads"
         case .music: "music"
@@ -1064,11 +1173,10 @@ enum PlozziOSDestination: Identifiable, Hashable {
         case "home": self = .home
         case "watchlist": self = .watchlist
         case "upcoming": self = .upcoming
-        case "discover": self = .discover
         case "liveTV": self = .liveTV
         case "downloads": self = .downloads
         case "music": self = .music
-        case "search": self = .search
+        case "search", "discover": self = .search
         case "settings": self = .settings
         case "allLibraries": self = .allLibraries
         default:
@@ -1088,7 +1196,6 @@ enum PlozziOSDestination: Identifiable, Hashable {
         case .home: "Home"
         case .watchlist: "Watchlist"
         case .upcoming: "Upcoming"
-        case .discover: "Discover"
         case .liveTV: "Live TV"
         case .downloads: "Downloads"
         case .music: "Music"
@@ -1109,7 +1216,6 @@ enum PlozziOSDestination: Identifiable, Hashable {
         case .home: "house"
         case .watchlist: "bookmark"
         case .upcoming: "calendar"
-        case .discover: "sparkles"
         case .liveTV: "antenna.radiowaves.left.and.right"
         case .downloads: "arrow.down.circle"
         case .music: "music.note"
@@ -1271,6 +1377,7 @@ struct PlozziOSTabShell: View {
     @State private var downloadNavigationID: UUID?
     @State private var hasChosenNavigationDestination = false
     @State private var scrollToTopRequest = 0
+    @State private var searchFocusRequest = 0
     let homeViewModelBox: LazyViewState<HomeViewModel>
     @Environment(\.plozziOSUpcomingFeedLoader) private var upcomingFeedLoader
     var sharedHomeViewModel: HomeViewModel {
@@ -1350,6 +1457,8 @@ struct PlozziOSTabShell: View {
     /// A pairing link parked until this shell's sheets have closed — see
     /// `PlozziOSRootView.receivePairingURL`.
     @Binding var deferredPairingURL: URL?
+    @Binding var presentedMediaLink: PlozziOSMediaLinkRequest?
+    let mediaLinkIsCurrent: @MainActor (PlozziOSMediaLinkRequest) -> Bool
     let onNotificationPresentationDismissed: (PlozziOSRootView.NotificationPresentation) -> Void
     let systemColorScheme: ColorScheme
     let onLiveTVActivityChanged: (Bool) -> Void
@@ -1364,6 +1473,8 @@ struct PlozziOSTabShell: View {
         homeEntrance: PlozziOSProfileHomeEntrance? = nil,
         onHomeEntranceReady: @escaping @MainActor (PlozziOSProfileHomeEntrance, String) -> Void = { _, _ in },
         deferredPairingURL: Binding<URL?>,
+        presentedMediaLink: Binding<PlozziOSMediaLinkRequest?> = .constant(nil),
+        mediaLinkIsCurrent: @escaping @MainActor (PlozziOSMediaLinkRequest) -> Bool = { _ in false },
         onNotificationPresentationDismissed:
             @escaping (PlozziOSRootView.NotificationPresentation) -> Void = { _ in },
         systemColorScheme: ColorScheme
@@ -1377,6 +1488,8 @@ struct PlozziOSTabShell: View {
         self.homeEntrance = homeEntrance
         self.onHomeEntranceReady = onHomeEntranceReady
         _deferredPairingURL = deferredPairingURL
+        _presentedMediaLink = presentedMediaLink
+        self.mediaLinkIsCurrent = mediaLinkIsCurrent
         self.onNotificationPresentationDismissed = onNotificationPresentationDismissed
         self.systemColorScheme = systemColorScheme
         let visible = Self.configuredDestinations(appModel: appModel)
@@ -1414,7 +1527,6 @@ struct PlozziOSTabShell: View {
                 case NavigationLibraryLayout.homeKey: return .home
                 case NavigationLibraryLayout.watchlistKey: return .watchlist
                 case NavigationLibraryLayout.upcomingKey: return .upcoming
-                case NavigationLibraryLayout.discoverKey: return .discover
                 case NavigationLibraryLayout.liveTVKey: return .liveTV
                 case NavigationLibraryLayout.searchKey: return .search
                 case NavigationLibraryLayout.downloadsKey: return .downloads
@@ -1485,6 +1597,23 @@ struct PlozziOSTabShell: View {
         return resolvedDestination(selectedDestination)
     }
 
+    private var visibleTabDestination: PlozziOSDestination? {
+        guard !isShowingMorePage else { return nil }
+        // More pushes the row natively without necessarily updating TabView.selection.
+        if let index = overflowNavigation.visibleDestinationIndex, tabDestinations.indices.contains(index) {
+            return tabDestinations[index]
+        }
+        return effectiveSelectedDestination
+    }
+
+    private var searchIsFrontmost: Bool {
+        !showingSettings && !showingProfileSwitcher && visibleTabDestination == .search
+    }
+
+    private var liveTVIsActive: Bool {
+        visibleTabDestination == .liveTV
+    }
+
     private var destinationSelection: Binding<PlozziOSDestination> {
         Binding(
             get: { effectiveSelectedDestination },
@@ -1492,6 +1621,7 @@ struct PlozziOSTabShell: View {
                 if usesOpaqueBottomBar, destination == effectiveSelectedDestination,
                    destination != .settings, !isShowingMorePage {
                     scrollToTopRequest &+= 1
+                    if destination == .search { searchFocusRequest &+= 1 }
                 }
                 openDestination(destination)
             }
@@ -1562,7 +1692,7 @@ struct PlozziOSTabShell: View {
     private func destinationContent(
         for destination: PlozziOSDestination, keepsNavigationBar: Bool = false
     ) -> some View {
-        if appModel.isOfflineMode && (destination == .discover || destination == .liveTV) {
+        if appModel.isOfflineMode && destination == .liveTV {
             PlozziOSOfflineUnavailableView()
         } else {
         switch destination {
@@ -1593,15 +1723,11 @@ struct PlozziOSTabShell: View {
                     && !showingSettings && !appModel.isSettingsPresented
             )
             .toolbarBackground(.hidden, for: .navigationBar)
-            .toolbarBackground(.hidden, for: .tabBar)
             .background { AppBackground(palette: palette) }
-            .background {
-                PlozziOSHomeSidebarOverlapProbe(
-                    enabled: effectiveSelectedDestination == .home && !isShowingMorePage,
-                    geometryModel: sidebarGeometry
-                )
-                .frame(width: 0, height: 0)
-            }
+            .modifier(PlozziOSHomeTabBackground(
+                isActive: effectiveSelectedDestination == .home && !isShowingMorePage,
+                sidebar: sidebarGeometry
+            ))
         case .watchlist:
             PlozziOSDestinationView(
                 destination: .watchlist,
@@ -1620,14 +1746,9 @@ struct PlozziOSTabShell: View {
                 .plozziOSItemNavigation(appModel: appModel)
                 .toolbarBackground(.automatic, for: .navigationBar)
                 .background { AppBackground(palette: palette) }
-        case .discover:
-            PlozziOSDiscoverView(appModel: appModel, onShowSettings: showSettings)
-                .plozziOSItemNavigation(appModel: appModel)
-                .toolbarBackground(.hidden, for: .navigationBar)
-                .background { AppBackground(palette: palette) }
         case .liveTV:
             PlozziOSLiveTVDestination(
-                isActive: effectiveSelectedDestination == .liveTV && !isShowingMorePage,
+                isActive: liveTVIsActive,
                 profileID: appModel.profiles.activeProfileID,
                 preferencesNamespace: appModel.profiles.activeNamespace,
                 playbackOrientation: appModel.settings.playback.settings.orientation,
@@ -1682,6 +1803,8 @@ struct PlozziOSTabShell: View {
                 onShowSettings: showSettings,
                 keepsNavigationBar: keepsNavigationBar
             )
+            .environment(\.plozziOSSearchIsFrontmost, searchIsFrontmost)
+            .environment(\.plozziOSSearchFocusRequest, searchFocusRequest)
             .plozziOSItemNavigation(appModel: appModel)
             .toolbarBackground(.hidden, for: .navigationBar)
             .background { AppBackground(palette: palette) }
@@ -1752,6 +1875,7 @@ struct PlozziOSTabShell: View {
         return HomeViewModel(
             accounts: appModel.accountsProviders.homeAccounts,
             profileNamespace: appModel.profiles.activeNamespace,
+            trackerWatchHistory: appModel.accountsProviders.trackerWatchHistory,
             contentStore: appModel.isOfflineMode
                 ? NoOpHomeContentStore()
                 : HomeContentStore(namespace: appModel.profiles.activeNamespace),
@@ -1829,18 +1953,30 @@ struct PlozziOSTabShell: View {
                 hasOpaqueBottomBar: usesOpaqueBottomBar,
                 overflowNavigation: overflowNavigation,
                 scrollToTopRequest: scrollToTopRequest,
+                onNativeTabReselection: { index in
+                    if tabDestinations.firstIndex(of: .search) == index {
+                        searchFocusRequest &+= 1
+                    }
+                },
                 onPageReselection: UpcomingView.scrollToToday
             )
             .frame(width: 0, height: 0)
         }
+        .plozzFullScreenCover(item: $presentedMediaLink) { request in
+            PlozziOSMediaLinkDestination(appModel: appModel, request: request) { mediaLinkIsCurrent(request) }
+                .id(request.id)
+        }
         .environment(sharedHomeViewModel)
+        .background {
+            PlozziOSWidgetPublication(appModel: appModel, home: sharedHomeViewModel, upcomingScope: upcomingScopeKey)
+        }
         .task(id: "\(upcomingScopeKey)|\(sharedHomeViewModel.upcoming.refreshRevision)|\(appModel.isLiveTVProfileAuthorized)") {
             await refreshUpcoming()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { sharedHomeViewModel.upcoming.refreshIfStale() }
         }
-        .environment(\.homeContentSnapshot, sharedHomeViewModel)
+        .homeEditorSnapshot(sharedHomeViewModel)
         .onChange(of: appModel.allowsHomeContentLoading, initial: true) { _, allowed in
             if !allowed { sharedHomeViewModel.cancelPendingLoad() }
         }
@@ -1994,7 +2130,7 @@ struct PlozziOSTabShell: View {
         .onChange(of: isShowingMorePage) { _, showingMore in
             if showingMore { heroTrailerController.stop() }
         }
-        .onChange(of: effectiveSelectedDestination == .liveTV && !isShowingMorePage, initial: true) { _, active in
+        .onChange(of: liveTVIsActive, initial: true) { _, active in
             onLiveTVActivityChanged(active)
         }
         .onDisappear { onLiveTVActivityChanged(false) }
@@ -2102,7 +2238,7 @@ struct PlozziOSTabShell: View {
                 onSwitchTo: { pendingSwitchProfileID = $0 },
                 systemColorScheme: systemColorScheme
             )
-            .environment(\.homeContentSnapshot, sharedHomeViewModel)
+            .homeEditorSnapshot(sharedHomeViewModel)
             .environment(\.themeMusicPreviewResolver, {
                 try await ThemeMusicPreviewResolver.resolve(
                     content: homeViewModelBox.existingValue(forKey: homeContentIdentity)?.state.value,
@@ -2268,6 +2404,7 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
     var hasOpaqueBottomBar = false
     var overflowNavigation: PlozziOSOverflowNavigation?
     var scrollToTopRequest = 0
+    var onNativeTabReselection: ((Int) -> Void)?
     var onPageReselection: ((UIScrollView) -> Bool)?
 
     func makeUIViewController(context: Context) -> Controller { Controller() }
@@ -2286,6 +2423,7 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
         controller.musicDockUsesBottomBar = musicDockUsesBottomBar
         controller.hasOpaqueBottomBar = hasOpaqueBottomBar
         controller.overflowNavigation = overflowNavigation
+        controller.onNativeTabReselection = onNativeTabReselection
         controller.onPageReselection = onPageReselection
         controller.install()
         controller.receiveScrollToTopRequest(scrollToTopRequest)
@@ -2298,6 +2436,7 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
         controller.onSettingsVisibilityChange = nil
         controller.onBottomBarVisibilityChange = nil
         controller.overflowNavigation = nil
+        controller.onNativeTabReselection = nil
         controller.onPageReselection = nil
     }
 
@@ -2328,6 +2467,7 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
         var musicDockUsesBottomBar = true
         var hasOpaqueBottomBar = false
         var onPageReselection: ((UIScrollView) -> Bool)?
+        var onNativeTabReselection: ((Int) -> Void)?
         private final class MusicInset {
             weak var controller: UIViewController?
             var amount: CGFloat = 0
@@ -2355,6 +2495,7 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
         private weak var previousOverflowDelegate: (any UITableViewDelegate)?
         private weak var previousMoreDelegate: (any UINavigationControllerDelegate)?
         private var previousMoreNavigationBarHidden: Bool?
+        private var overflowUpdate: Task<Void, Never>?
         private var moreIsTransitioning = false
         private let bottomBarObserver = BottomBarObservationView()
         private let musicContentObserver = BottomBarObservationView()
@@ -2436,9 +2577,11 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
             return nil
         }
 
-        private func tabControllers(in tabs: UITabBarController) -> [UIViewController?] {
-            // Native UITab-backed controllers need not populate the legacy array.
-            tabs.tabs.isEmpty ? (tabs.viewControllers ?? []) : tabs.tabs.map(\.viewController)
+        private func tabIndex(of controller: UIViewController, in tabs: UITabBarController) -> Int? {
+            let nativeTabs = tabs.tabs
+            if nativeTabs.isEmpty { return tabs.viewControllers?.firstIndex { $0 === controller } }
+            guard let tab = controller.tab else { return nil }
+            return nativeTabs.firstIndex { $0 === tab }
         }
 
         func restore() {
@@ -2459,6 +2602,8 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
             }
             previousMoreDelegate = nil
             previousMoreNavigationBarHidden = nil
+            overflowUpdate?.cancel()
+            overflowUpdate = nil
             moreIsTransitioning = false
             restoreOverflowTable()
             if owner?.delegate === self { owner?.delegate = previousDelegate }
@@ -2551,14 +2696,16 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
         private func reportSettingsVisibility() {
             guard let owner else { return }
             let tab = tabIndex.flatMap { owner.tabs.indices.contains($0) ? owner.tabs[$0] : nil }
-            let controller = tab?.viewController
-            let inTabBar = controller.map { controller in
-                !owner.isTabBarHidden && (
-                    tab?.hasVisiblePlacement == true
-                        || (owner.tabBar.items ?? []).contains { $0 === controller.tabBarItem }
-                )
+            let visible = tab.map { tab in
+                guard !tab.isHidden else { return false }
+                if !owner.sidebar.isHidden { return true }
+                guard !owner.isTabBarHidden else { return false }
+                if tab.hasVisiblePlacement { return true }
+                let items = owner.tabBar.items ?? []
+                return owner.children.contains { child in
+                    child.tab === tab && items.contains { $0 === child.tabBarItem }
+                }
             } ?? false
-            let visible = tab?.isHidden == false && (inTabBar || !owner.sidebar.isHidden)
             guard reportedSettingsVisibility != visible else { return }
             reportedSettingsVisibility = visible
             Task { @MainActor [weak self, weak owner] in
@@ -2577,8 +2724,8 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
             }
             // Layout also runs inside the native push. Only willShow may change
             // the bar during that transition, using UIKit's animation transaction.
-            if !moreIsTransitioning, let shown = more.topViewController {
-                updateOverflowNavigation(in: more, showing: shown, animated: false)
+            if !moreIsTransitioning {
+                updateOverflowNavigation(in: more, showing: more.topViewController, animated: false)
             }
             func findTable(in view: UIView) -> UITableView? {
                 if let table = view as? UITableView { return table }
@@ -2637,13 +2784,12 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
 
         private func updateOverflowNavigation(
             in navigationController: UINavigationController,
-            showing viewController: UIViewController,
+            showing viewController: UIViewController?,
             animated: Bool
         ) {
-            guard let owner, let overflowNavigation,
+            guard let owner, overflowNavigation != nil,
                   navigationController === owner.moreNavigationController else { return }
-            let controllers = tabControllers(in: owner)
-            let index = controllers.firstIndex { $0 === viewController }
+            let index = viewController.flatMap { tabIndex(of: $0, in: owner) }
             // More wraps the tab's existing SwiftUI NavigationStack. Only the
             // inner bar should draw chrome while a destination is on screen.
             let hidesOuterBar = index != nil || previousMoreNavigationBarHidden == true
@@ -2652,18 +2798,23 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
             }
             // UIKit already knows which pages are in More before the user taps
             // a row. Don't reconfigure the incoming SwiftUI stack mid-slide.
-            let items = owner.tabBar.items ?? []
-            var indices = IndexSet()
-            if items.contains(where: { $0 === navigationController.tabBarItem }) {
-                indices = IndexSet(Self.overflowIndices(controllers: controllers, visibleItems: items))
-            }
-            if let index { indices.insert(index) }
-            guard overflowNavigation.destinationIndices != indices || overflowNavigation.destinationIndex != index
-                    || overflowNavigation.navigationController !== navigationController else { return }
-            Task { @MainActor [weak self, weak owner, weak navigationController, weak viewController] in
-                guard let self, let owner, let navigationController, let viewController,
-                      self.owner === owner, navigationController.topViewController === viewController else { return }
-                overflowNavigation.update(destinationIndices: indices, destinationIndex: index, navigationController: navigationController)
+            guard overflowUpdate == nil else { return }
+            overflowUpdate = Task { @MainActor [weak self, weak owner] in
+                guard !Task.isCancelled, let self else { return }
+                self.overflowUpdate = nil
+                guard let owner, self.owner === owner,
+                      let overflow = self.overflowIndices(in: owner) else { return }
+                // More can retain its previous top page after that page becomes a direct tab.
+                let more = owner.moreNavigationController
+                let indices = IndexSet(overflow)
+                let index = more.topViewController.flatMap { self.tabIndex(of: $0, in: owner) }
+                self.overflowNavigation?.update(
+                    destinationIndices: indices,
+                    destinationIndex: index.flatMap { indices.contains($0) ? $0 : nil },
+                    navigationController: more,
+                    isSelected: owner.tabBar.selectedItem === more.tabBarItem
+                        || owner.selectedViewController === more || owner.selectedViewController === more.topViewController
+                )
             }
         }
 
@@ -2682,12 +2833,8 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
 
         func tableView(_ tableView: UITableView, willSelectRowAt indexPath: IndexPath) -> IndexPath? {
             // Native More bypasses the tab-selection delegate when it pushes a row.
-            if let owner, let tabIndex, indexPath.section == 0 {
-                let controllers = tabControllers(in: owner)
-                let visibleItems = owner.tabBar.items ?? []
-                let overflow = Self.overflowIndices(controllers: controllers, visibleItems: visibleItems)
+            if let owner, let tabIndex, indexPath.section == 0, let overflow = overflowIndices(in: owner) {
                 if overflow.count == tableView.numberOfRows(inSection: 0),
-                   controllers.indices.contains(tabIndex),
                    overflow.indices.contains(indexPath.row),
                    overflow[indexPath.row] == tabIndex {
                     action?()
@@ -2711,11 +2858,25 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
             previousOverflowDelegate?.tableView?(tableView, didSelectRowAt: indexPath)
         }
 
-        private static func overflowIndices(controllers: [UIViewController?], visibleItems: [UITabBarItem]) -> [Int] {
-            controllers.indices.filter { index in
-                guard let controller = controllers[index] else { return true }
-                return !visibleItems.contains { $0 === controller.tabBarItem }
+        private func overflowIndices(in tabs: UITabBarController) -> [Int]? {
+            let items = tabs.tabBar.items ?? []
+            guard items.contains(where: { $0 === tabs.moreNavigationController.tabBarItem }) else { return [] }
+            let nativeTabs = tabs.tabs
+            if nativeTabs.isEmpty {
+                return (tabs.viewControllers ?? []).enumerated().compactMap { index, controller in
+                    items.contains { $0 === controller.tabBarItem } ? nil : index
+                }
             }
+            // UITab.viewController runs the provider. Inspect UIKit's attached
+            // direct pages instead, even while SwiftUI is replacing its tabs.
+            let direct = Set(tabs.children.compactMap { child -> ObjectIdentifier? in
+                guard let tab = child.tab, items.contains(where: { $0 === child.tabBarItem }) else { return nil }
+                return ObjectIdentifier(tab)
+            })
+            // A partial layout isn't a new More row order.
+            let overflow = nativeTabs.indices.filter { !direct.contains(ObjectIdentifier(nativeTabs[$0])) }
+            guard nativeTabs.count - overflow.count == items.count - 1 else { return nil }
+            return overflow
         }
 
         private func reportOverflowVisibility() {
@@ -2733,6 +2894,7 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
 
         func tabBarController(_ tabBarController: UITabBarController, didSelectTab selectedTab: UITab, previousTab: UITab?) {
             previousDelegate?.tabBarController?(tabBarController, didSelectTab: selectedTab, previousTab: previousTab)
+            installOverflowAction(in: tabBarController)
             reportOverflowVisibility()
             reportBottomBarVisibility()
         }
@@ -2752,19 +2914,27 @@ struct PlozziOSSettingsTabAction: UIViewControllerRepresentable {
             }
             let reselectsCurrentTab = tabBarController.selectedTab === tab
             let allowed = previousDelegate?.tabBarController?(tabBarController, shouldSelectTab: tab) ?? true
-            if allowed && reselectsCurrentTab { scrollSelectedPageToTop() }
+            if allowed && reselectsCurrentTab {
+                if let index = tabBarController.tabs.firstIndex(where: { $0 === tab }) {
+                    onNativeTabReselection?(index)
+                }
+                scrollSelectedPageToTop()
+            }
             return allowed
         }
 
         func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
-            let controllers = tabControllers(in: tabBarController)
-            if let tabIndex, controllers.indices.contains(tabIndex), controllers[tabIndex] === viewController {
+            let index = tabIndex(of: viewController, in: tabBarController)
+            if let tabIndex, index == tabIndex {
                 action?()
                 return false
             }
             let reselectsCurrentTab = tabBarController.selectedViewController === viewController
             let allowed = previousDelegate?.tabBarController?(tabBarController, shouldSelect: viewController) ?? true
             if allowed && reselectsCurrentTab && viewController !== tabBarController.moreNavigationController {
+                if let index {
+                    onNativeTabReselection?(index)
+                }
                 scrollSelectedPageToTop()
             }
             return allowed
@@ -2859,7 +3029,7 @@ private struct PlozziOSDestinationView: View {
                 viewModel: sharedHomeViewModel,
                 onShowSettings: onShowSettings
             )
-        case .discover, .upcoming, .liveTV, .library, .allLibraries, .music:
+        case .upcoming, .liveTV, .library, .allLibraries, .music:
             EmptyView()
         case .search:
             PlozziOSSearchView(
@@ -2976,6 +3146,10 @@ struct PlozziOSWatchlistLandingView: View {
             watchlistIntentRevision &+= 1
         }
         .navigationTitle(navigationTitles(NavigationLibraryLayout.watchlistKey, default: Text("Watchlist")))
+        .task {
+            guard appModel.allowsHomeContentLoading else { return }
+            await appModel.refreshWatchlistOnRevisit()
+        }
         .environment(\.plozzCardCaptionView, .watchlist)
         .toolbarTitleDisplayMode(isOverflowDestination ? .inline : .large)
         .toolbar {
@@ -3136,6 +3310,7 @@ struct PlozziOSProfileAccessGateView: View {
                 ParentalPINView(
                     destination: request.target,
                     errorMessage: request.error,
+                    isSubmitting: appModel.parentalSwitch == nil,
                     onSubmit: { appModel.submitParentalPIN($0) },
                     onCancel: cancel
                 )

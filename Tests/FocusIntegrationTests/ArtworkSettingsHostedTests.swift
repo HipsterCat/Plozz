@@ -168,6 +168,9 @@ final class ArtworkSettingsHostedTests: XCTestCase {
         ) { window in
             let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
             let label = try XCTUnwrap(self.collectionLabelFrames(in: window, matchingText: "Show Top Shelf").first)
+            let copy = try self.collectionLabelFrames(in: window).map(\.text).joined(separator: " ")
+            XCTAssertTrue(copy.contains("multiple Apple TV profiles") && copy.contains("last profile used in Plozz"),
+                          "The profile-switch warning must be visible before enabling Top Shelf: \(copy)")
             let focused = try self.nativeFocusedFrame(system, in: window)
             XCTAssertTrue(focused.contains(CGPoint(x: label.frame.midX, y: label.frame.midY)))
             XCTAssertEqual(model.settings, initial)
@@ -1031,7 +1034,7 @@ final class ArtworkSettingsHostedTests: XCTestCase {
                 navigation.push(pageID: page.rawValue, animated: false)
                 let shown = try await self.capture(window, name: "hero-\(page.rawValue)", includeMaster: true)
                 let expected = page == .titles ? "Continue Watching"
-                    : page == .ratings ? "Show ratings" : "Home autoplay"
+                    : page == .ratings ? "Show ratings" : "Autoplay on Home"
                 XCTAssertTrue(shown.contains(expected), shown)
                 if page == .titles {
                     XCTAssertTrue(shown.contains("Content sources"), shown)

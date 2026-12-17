@@ -8,13 +8,14 @@ import PlozzCoreUI
 /// next library step; other imported users are never authenticated here.
 struct PlexUserSelectionView: View {
     let selection: PlexHomeUsersModel.PendingPlexUserSelection
-    let onImportAll: () -> PlexHomeProfileImportResult
-    let onSelect: (PlexHomeUser, Bool) -> Bool
+    var onSetupBack: (() -> Void)? = nil
+    let onImportAll: ([String: String]) -> PlexHomeProfileImportResult
+    let onSelect: (PlexHomeUser, Bool, [String: String]) -> Bool
 
     var body: some View {
         PlexHomeOnboardingView(
             serverName: selection.serverName, users: selection.users, existingUserIDs: selection.existingUserIDs,
-            onImportAll: onImportAll, onSelect: onSelect
+            profileChoices: selection.profileChoices, onSetupBack: onSetupBack, onImportAll: onImportAll, onSelect: onSelect
         )
             .id(selection.id)
     }

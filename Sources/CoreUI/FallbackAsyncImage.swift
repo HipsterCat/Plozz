@@ -60,6 +60,7 @@ public struct FallbackAsyncImage<Content: View, Placeholder: View>: View {
     private let content: (Image) -> Content
     private let placeholder: () -> Placeholder
     private var showsPlaceholderWhileLoading = false
+    private var revealsColdPoster = false
 
     public init(
         references: [ArtworkReference],
@@ -112,6 +113,7 @@ public struct FallbackAsyncImage<Content: View, Placeholder: View>: View {
                     sharedResolutionIdentity: sharedResolutionIdentity,
                     lookupIdentity: lookupIdentity,
                     showsPlaceholderWhileLoading: showsPlaceholderWhileLoading,
+                    revealsColdPoster: revealsColdPoster,
                     content: .image(content),
                     placeholder: placeholder
                 )
@@ -138,6 +140,12 @@ public struct FallbackAsyncImage<Content: View, Placeholder: View>: View {
     public func showingPlaceholderWhileLoading(_ isVisible: Bool) -> Self {
         var copy = self
         copy.showsPlaceholderWhileLoading = isVisible
+        return copy
+    }
+
+    func revealingVisiblePoster() -> Self {
+        var copy = self
+        copy.revealsColdPoster = true
         return copy
     }
 
@@ -175,6 +183,7 @@ public struct FallbackAsyncImage<Content: View, Placeholder: View>: View {
     /// Supplies the resolver's initial cached bitmap directly to native artwork,
     /// retaining one content identity while an uncached image arrives. The key
     /// identifies the displayed resolution, including its source/policy boundary.
+    /// Without a bitmap, a nil key means pending; a key means this request finished without art.
     public func resolvedBitmap<ResolvedContent: View>(
         reportingHeroArtwork id: String? = nil,
         replay: ArtworkBitmapReplay? = nil,
@@ -551,6 +560,9 @@ private struct FilteredArtworkImage<Content: View, Placeholder: View>: View {
     let placeholder: () -> Placeholder
 
     @State private var image: UIImage?
+    @State private var posterAnchor: PendingPosterAnchor.Reference?
+    @State private var posterRevealFinished = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(tvOS)
     @Environment(\.artworkResolutionState) private var artworkResolution
     @Environment(\.detailEntranceSession) private var detailEntrance
@@ -602,6 +614,7 @@ private struct FilteredArtworkImage<Content: View, Placeholder: View>: View {
         lookupIdentity: String? = nil,
         reportedHeroID: String? = nil,
         showsPlaceholderWhileLoading: Bool = false,
+        revealsColdPoster: Bool = false,
         content: ResolvedArtworkContent<Content>,
         @ViewBuilder placeholder: @escaping () -> Placeholder
     ) {
@@ -685,7 +698,9 @@ private struct FilteredArtworkImage<Content: View, Placeholder: View>: View {
                 prefersLandscape: prefersLandscape
             )
         } : nil
-        _image = State(initialValue: prepared?.image ?? seeded?.image ?? preparedPreview?.image ?? seededPreview?.image)
+        let firstImage = prepared?.image ?? seeded?.image ?? preparedPreview?.image ?? seededPreview?.image
+        _image = State(initialValue: firstImage)
+        _posterAnchor = State(initialValue: revealsColdPoster && firstImage == nil ? .init() : nil)
         _resolved = State(initialValue: prepared != nil || seeded != nil || preparedPreview != nil || seededPreview != nil)
         _isPreviewQuality = State(initialValue: prepared == nil && seeded == nil
             && (preparedPreview != nil || seededPreview != nil))
@@ -727,17 +742,34 @@ private struct FilteredArtworkImage<Content: View, Placeholder: View>: View {
         Group {
             switch content {
             case .bitmap(let render):
-                render(
-                    selectedDisplayIdentity == displayIdentity ? image : nil,
-                    selectedDisplayIdentity == displayIdentity ? loadedKey : nil
-                )
+                let current = selectedDisplayIdentity == displayIdentity
+                render(current ? image : nil, current && (image != nil || artworkUnavailable) ? loadedKey : nil)
             case .image(let render):
-                if let image {
+                if let posterAnchor {
+                    let shouldFade = !reduceMotion && image != nil && posterAnchor.view.map {
+                        PosterArtworkReveal.isVisible($0, withinScrollViewports: true)
+                    } == true
+                    ZStack {
+                        if image == nil || !posterRevealFinished {
+                            pendingArtwork
+                                .accessibilityHidden(image != nil)
+                                .background { if !resolved { PendingPosterAnchor(reference: posterAnchor) } }
+                                .transition(.identity)
+                        }
+                        if let image {
+                            render(Image(uiImage: image))
+                                .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                        }
+                    }
+                    .transaction(value: image != nil) { transaction in
+                        transaction.animation = shouldFade ? .easeInOut(duration: PosterArtworkReveal.duration) : nil
+                        guard image != nil else { return }
+                        transaction.addAnimationCompletion(criteria: .removed) { posterRevealFinished = true }
+                    }
+                } else if let image {
                     render(Image(uiImage: image))
-                } else if resolved || showsPlaceholderWhileLoading {
-                    placeholder()
                 } else {
-                    palette.fill
+                    pendingArtwork
                 }
             }
         }
@@ -773,6 +805,16 @@ private struct FilteredArtworkImage<Content: View, Placeholder: View>: View {
             await resolve()
         }
     }
+
+    @ViewBuilder private var pendingArtwork: some View {
+        if showsPlaceholderWhileLoading || artworkUnavailable {
+            placeholder()
+        } else {
+            palette.fill
+        }
+    }
+
+    private var artworkUnavailable: Bool { image == nil && resolved && loadedKey == taskKey }
 
     private func resolve() async {
         guard !Task.isCancelled else { return }

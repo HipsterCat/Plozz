@@ -51,12 +51,13 @@ public struct TraktScrobbleIntent: Codable, Hashable, Sendable {
     package var trackerAdmissions: [String: String]?
     public var kind: MediaItemKind
     public var title: String?  // l10n:content — media title
-    /// Series title for episodes, so anime trackers can title-search brand-new
-    /// shows that public id maps (ARM) haven't indexed yet. Nil for movies.
+    /// Series title for display and adapters that accept title metadata.
     public var seriesTitle: String?  // l10n:content — media title
     public var year: Int?
     public var seasonNumber: Int?
     public var episodeNumber: Int?
+    public var episodeNumberEnd: Int?
+    public var episodeOrdering: EpisodeOrdering?
     /// External ids (imdb/tmdb/tvdb/trakt, mixed casing tolerated downstream).
     public var providerIDs: [String: String]
     /// Watched percent at the scrobble (0...100).
@@ -69,6 +70,8 @@ public struct TraktScrobbleIntent: Codable, Hashable, Sendable {
         year: Int?,
         seasonNumber: Int?,
         episodeNumber: Int?,
+        episodeNumberEnd: Int? = nil,
+        episodeOrdering: EpisodeOrdering? = nil,
         providerIDs: [String: String],
         progress: Double
     ) {
@@ -78,6 +81,8 @@ public struct TraktScrobbleIntent: Codable, Hashable, Sendable {
         self.year = year
         self.seasonNumber = seasonNumber
         self.episodeNumber = episodeNumber
+        self.episodeNumberEnd = episodeNumberEnd
+        self.episodeOrdering = episodeOrdering
         self.providerIDs = providerIDs
         self.progress = progress
     }
@@ -96,6 +101,9 @@ public struct TraktScrobbleIntent: Codable, Hashable, Sendable {
 /// optional played flag, plus an optional one-shot Trakt mirror. The reconciler
 /// drains it best-effort and idempotently — applying it twice is harmless.
 public struct WatchMutation: Codable, Hashable, Sendable, Identifiable {
+    /// Broadcast completion crosses asynchronous authorization before the shell
+    /// can create its durable mutation. Do not lose the event's capture policy.
+    @TaskLocal package static var trackerOnlyAtCapture = false
     public var id: UUID
     public private(set) var authorization: WatchMutationAuthorization?
     public private(set) var serverScope: WatchMutationServerScope?
@@ -127,9 +135,45 @@ public struct WatchMutation: Codable, Hashable, Sendable, Identifiable {
     /// keyed by target id. Server clocks can run ahead of `capturedAt`.
     public var observedLastPlayedAt: [String: Date]
 
+    public struct PlaybackObservation: Equatable, Sendable {
+        let capturedAt: Date
+        let lastPlayedByTarget: [String: Date]
+
+        /// A server clock can be ahead of the device. Only playback beyond what
+        /// the user had already seen when choosing the action supersedes it.
+        public func includes(_ item: MediaItem) -> Bool {
+            let lastPlayed = item.lastPlayedAt ?? .distantPast
+            if lastPlayed <= capturedAt { return true }
+            if item.sources.isEmpty {
+                guard let account = item.sourceAccountID else { return false }
+                return lastPlayed <= (lastPlayedByTarget["\(account):\(item.id)"] ?? .distantPast)
+            }
+            var latest = capturedAt
+            for source in item.sources {
+                guard let date = source.lastPlayedAt else { continue }
+                guard date <= max(capturedAt, lastPlayedByTarget[source.id] ?? .distantPast) else { return false }
+                latest = max(latest, date)
+            }
+            return lastPlayed <= latest
+        }
+    }
+
+    public var playbackObservation: PlaybackObservation {
+        .init(capturedAt: capturedAt, lastPlayedByTarget: observedLastPlayedAt)
+    }
+
     /// Servers still needing this write. The reconciler removes a target as it
     /// succeeds, so a partial fan-out resumes exactly where it left off.
     public var targets: [WatchMutationTarget]
+
+    /// Keep source identity for tracker matching, but never expand or deliver
+    /// this intent to a media server (including a share's local watch store).
+    package mutating func discardSourceDelivery() {
+        targets.removeAll()
+        expansionPending = false
+        targetRetries.removeAll()
+    }
+
     struct TargetRetry: Codable, Hashable, Sendable {
         var failures: Int
         var notBefore: Date
@@ -161,9 +205,9 @@ public struct WatchMutation: Codable, Hashable, Sendable, Identifiable {
     public var wetrakrCapturedAt: Date?
     /// Shared by completion checkpoints and the final stop of one viewing session.
     public var wetrakrIdempotencyKey: String?
-    /// Whether the AniList mirror still needs writing (cleared on success).
+    /// Pending AniList playback report; current list state may make it a no-op.
     public var anilistPending: Bool
-    /// Whether the MAL mirror still needs writing (cleared on success).
+    /// Pending MAL playback report; current list state may make it a no-op.
     public var malPending: Bool
     /// Retry counter for backoff / give-up diagnostics.
     public var attempts: Int

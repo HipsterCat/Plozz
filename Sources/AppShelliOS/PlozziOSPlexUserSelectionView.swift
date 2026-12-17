@@ -7,8 +7,8 @@ import SwiftUI
 struct PlozziOSPlexUserSelectionView: View {
     let appModel: PlozziOSAppModel
     let selection: PlexHomeUsersModel.PendingPlexUserSelection
-    let onImportAll: () -> PlexHomeProfileImportResult
-    let onSelect: (PlexHomeUser, Bool) -> Bool
+    var onSetupBack: (() -> Void)?
+    var onSetupClose: (() -> Void)?
     @State private var hasPresentedAuthorization = false
 
     var body: some View {
@@ -16,10 +16,25 @@ struct PlozziOSPlexUserSelectionView: View {
             NavigationStack {
                 PlexHomeOnboardingView(
                     serverName: selection.serverName, users: selection.users, existingUserIDs: selection.existingUserIDs,
-                    onImportAll: onImportAll, onSelect: onSelect
+                    profileChoices: selection.profileChoices, onSetupBack: onSetupBack,
+                    onImportAll: { choices in
+                        guard appModel.plexHomeUsers.pendingPlexUserSelection?.id == selection.id else { return .failed }
+                        return appModel.importPlexHomeProfilesDuringOnboarding(profileChoices: choices)
+                    },
+                    onSelect: { user, all, choices in
+                        guard appModel.plexHomeUsers.pendingPlexUserSelection?.id == selection.id else { return false }
+                        return appModel.selectPlexUserDuringOnboarding(user, addAllProfiles: all, profileChoices: choices)
+                    }
                 )
                     .id(selection.id)
                     .settingsPageSurface()
+                    .toolbar {
+                        if let onSetupClose {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Close", systemImage: "xmark", action: onSetupClose)
+                            }
+                        }
+                    }
             }
             .opacity(presentsProfileAuthorization ? 0 : 1)
             .allowsHitTesting(!presentsProfileAuthorization)

@@ -151,11 +151,7 @@ struct PlozziOSHomeEmptyState: View {
             ScrollView {
                 VStack(spacing: 28) {
                     VStack(spacing: 16) {
-                        Image("PlozzLogo")
-                            .renderingMode(.original)
-                            .resizable()
-                            .interpolation(.none)
-                            .scaledToFit()
+                        PlozzBrandArtwork(.neutral)
                             .frame(width: 64, height: 64)
                             .accessibilityHidden(true)
                         VStack(spacing: 8) {
@@ -282,6 +278,8 @@ struct PlozziOSHomeView: View {
     @State private var isRequestingHero = false
     @State private var heroRequestStatuses: [String: MediaAvailabilityStatus] = [:]
     @State private var heroStatusContext: String?
+    @State private var completedStatusKey: HeroStatusRefreshKey?
+    @State private var confirmedStatusIDs: Set<String> = []
     /// High-frequency overscroll state. The Home page passes this reference without
     /// reading it; only the hero backdrop leaf observes `distance`, so pulling no
     /// longer invalidates every Home row on every scroll tick.
@@ -310,6 +308,8 @@ struct PlozziOSHomeView: View {
     @State private var rowBrowser: HomeRowBrowseModel?
     @State private var showingHomeCustomization = false
     @State private var showingUpcoming = false
+    // The feed can temporarily remove a row during reconnect. Keep only its leading ID in this Home.
+    @State private var releasePositions: [HomeRowID: UpcomingRelease.ID] = [:]
     @State private var editingHomeRow: PlozziOSHomeRowSettingsRoute?
     @State private var heroFreshnessRefresh = HeroFreshnessRefreshDriver()
     private let appModel: PlozziOSAppModel
@@ -319,7 +319,6 @@ struct PlozziOSHomeView: View {
     private let heroMetadataEnricher: HeroMetadataEnricher
 
     private func browseAction(for row: HomePresentationRow) -> (() -> Void)? {
-        if row.id == .global(.comingSoon) { return { showingUpcoming = true } }
         guard row.supportsBrowsing(
             loadedItemThreshold: isRunningOnMac ? PlozziOSMediaRailLayout.desktopBrowseThreshold : nil
         ) else { return nil }
@@ -402,11 +401,29 @@ struct PlozziOSHomeView: View {
         }
     }
 
+    private var failedPlexAccount: Account? {
+        let accounts = appModel.accountsProviders.navigationAccounts
+        let failures = appModel.settings.discoveredLibraries.failures
+        return accounts.first { account in
+            account.server.provider == .plex && (failures[account.id] == .serverUnreachable
+                || (accounts.count == 1 && failures[account.id] == nil))
+        }
+    }
+
+    @ViewBuilder private var plexLibraryRecovery: some View {
+        if homeIsFrontmost, homePageIsVisible, !appModel.isOfflineMode, let account = failedPlexAccount {
+            PlozziOSPlexNetworkRecovery(server: account.server, failure: .serverUnreachable) {
+                await viewModel.load()
+            }
+            .id(appModel.navigationLibrariesScopeKey)
+        }
+    }
+
     var body: some View {
         let displayState = HomePresentationRow.displayState(
             viewModel.state, liveTV: liveTV,
             visibility: appModel.settings.homeVisibility.visibility,
-            upcoming: viewModel.upcoming.homeReleases
+            upcoming: viewModel.upcoming.homeReleases()
         )
         let hasScrollingContent = switch displayState {
         case .idle, .loading, .loaded: true
@@ -434,6 +451,8 @@ struct PlozziOSHomeView: View {
                 } description: {
                     Text(error.userMessage)
                 } actions: {
+                    ProfileUnlockButton(error)
+                    if error == .serverUnreachable { plexLibraryRecovery }
                     Button("Try Again") {
                         Task { await viewModel.load() }
                     }
@@ -450,9 +469,6 @@ struct PlozziOSHomeView: View {
         // The portrait hero is sized to the phone, not to a constant — see
         // `HeroStageMetrics`. Published here so the loading skeleton reserves the
         // same height the real hero will take, rather than reflowing when it lands.
-        .task(id: viewModel.state.diagnosticName) {
-            seedHeroFromCachedRowsIfNeeded()
-        }
         .modifier(HomeEntranceReadiness(profileID: entranceProfileID, ready: !hasScrollingContent))
         .modifier(HomeSignInOverlay(appModel: appModel, isVisible: homeIsFrontmost && homePageIsVisible))
         .modifier(
@@ -493,29 +509,12 @@ struct PlozziOSHomeView: View {
                 accounts: appModel.accountsProviders.resolvedActiveAccounts,
                 spoilerSettings: appModel.settings.spoilers.settings
             )
+            .environment(\.cinemaPreviewSupport, appModel.cinemaPreviewSupport)
             .id(ObjectIdentifier(appModel.settings.homeVisibility))
         }
         // Capturing the whole Home view here loops navigation updates on iOS 18.
-        .navigationDestination(item: $rowBrowser) { [appModel, horizontalSizeClass, dynamicTypeSize, isRunningOnMac] browser in
-            HomeRowBrowseView(
-                model: browser,
-                columns: browser.style == .landscape
-                    ? appModel.settings.density.density.iOSLandscapeGridColumns(
-                        horizontalSizeClass: horizontalSizeClass, isRunningOnMac: isRunningOnMac
-                    )
-                    : appModel.settings.density.density.iOSPosterGridColumns(
-                        horizontalSizeClass: horizontalSizeClass, isRunningOnMac: isRunningOnMac
-                    )
-            ) { item in
-                PlozziOSHomeMediaCard(
-                    item: item, isLandscape: browser.style == .landscape,
-                    provider: item.sourceAccountID.flatMap { appModel.accountsProviders.provider(forAccountID: $0) }
-                )
-            }
-            .environment(\.plozzMetrics, PlozziOSMediaLayout.metrics(
-                density: appModel.settings.density.density, dynamicTypeSize: dynamicTypeSize,
-                isRunningOnMac: isRunningOnMac
-            ))
+        .navigationDestination(item: $rowBrowser) { [appModel] browser in
+            PlozziOSRowBrowser(browser: browser, appModel: appModel)
         }
         .onChange(of: ObjectIdentifier(viewModel)) { _, _ in
             rowBrowser?.invalidate()
@@ -628,6 +627,11 @@ struct PlozziOSHomeView: View {
                 for: appModel.settings.homeVisibility.visibility
             )
         }
+        .refreshHomeAtEpisodeRelease(
+            viewModel, visibility: appModel.settings.homeVisibility.visibility,
+            isVisible: scenePhase == .active && homeIsFrontmost && homePageIsVisible && appModel.allowsHomeContentLoading
+                && playbackRequest == nil && pendingResumeRequest == nil
+        )
         .contentRefreshSurface(
             id: ContentRefreshSurfaceID(kind: .home),
             isVisible: homeIsFrontmost && homePageIsVisible && appModel.allowsHomeContentLoading
@@ -710,7 +714,8 @@ struct PlozziOSHomeView: View {
         .onDisappear { pendingResumeRequest = nil }
         .externalMediaOpeningFailures(externalOpening)
         .plozziOSPlayerCover(
-            item: $playbackRequest, orientation: appModel.settings.playback.settings.orientation
+            item: $playbackRequest, orientation: appModel.settings.playback.settings.orientation,
+            versionSelectionMode: appModel.settings.playback.settings.versionSelectionMode
         ) { request, orientation in
             if let provider = appModel.provider(for: request.item) {
                 PlozziOSPlayerView(request: request, provider: provider, orientation: orientation)
@@ -750,11 +755,7 @@ struct PlozziOSHomeView: View {
 
     private func heroRequestPresentation(inSheet: Bool) -> PlozziOSRequestPresentation {
         PlozziOSRequestPresentation(
-            presentsDownloads: Binding(
-                get: { heroSeasonRequestItem != nil },
-                set: { if !$0 { heroSeasonRequestItem = nil } }
-            ),
-            isSheet: inSheet,
+            isEnabled: (heroSeasonRequestItem != nil) == inSheet,
             error: $heroRequestError,
             confirmationItem: $heroRequestConfirmItem,
             confirmationSeasons: $heroRequestConfirmSeasons,
@@ -881,7 +882,8 @@ struct PlozziOSHomeView: View {
             surfaceRole: .home,
             dynamicTypeSize: dynamicTypeSize,
             containerHeight: heroContainerHeight,
-            isRunningOnMac: isRunningOnMac
+            isRunningOnMac: isRunningOnMac,
+            usesVerticalToolbar: usesVerticalToolbar
         ) / 2
         let presentationRows = viewModel.presentationRows(
             rows: rows, content: content, visibility: visibility.visibility, liveTV: liveTV,
@@ -909,6 +911,7 @@ struct PlozziOSHomeView: View {
                         appModel.settings.hero.effectiveSettings.autoAdvanceSeconds,
                     onPlay: { play($0, resumeAnchorID: $0.id) },
                     isRequesting: isRequestingHero,
+                    requestReadiness: heroRequestReadiness,
                     requestStatus: { heroRequestStatuses[$0.id] },
                     onRequest: beginHeroRequest,
                     onOpenSeasonRequests: { item in
@@ -961,6 +964,10 @@ struct PlozziOSHomeView: View {
                 }
             }
         } rows: {
+            if viewModel.rowFailures[.libraries] == .serverUnreachable {
+                plexLibraryRecovery
+                    .padding(.horizontal, PlozziOSPageLayout.horizontalInset(for: horizontalSizeClass))
+            }
             // Trending row intentionally NOT shown on iOS/iPadOS (2026-07-25).
             // It came from Seerr (`seerService.trending`) and had no tvOS
             // counterpart, so the two platforms disagreed about what Home
@@ -978,29 +985,58 @@ struct PlozziOSHomeView: View {
                 ) {
                     switch presentation.source {
                     case let .home(row):
-                        PlozziOSHomeRowView(
-                            row: row,
-                            appModel: appModel,
-                            viewModel: viewModel,
-                            watchlistIntentRevision: watchlistIntentRevision,
-                            watchlistLoadingPlaceholderCount:
-                                viewModel.watchlistLoadingPlaceholderCount,
-                            onBrowse: browseAction(for: presentation)
-                        )
-                    case let .liveTV(channels):
-                        PlozziOSHomeMediaRail(
-                            title: presentation.choice.localizedTitle.map(Text.init) ?? Text(verbatim: presentation.choice.title),
-                            items: [], style: .landscape,
-                            appModel: appModel, liveChannels: channels,
-                            onNavigationInteraction: viewModel.noteHomeNavigationInteraction
-                        )
-                    case let .library(row):
-                        if presentation.id == .global(.comingSoon) {
-                            UpcomingHomeRow(title: row.section.displayName, releases: viewModel.upcoming.homeReleases) {
-                                showingUpcoming = true
+                        if row.layoutOverride == .featured, row.kind == .libraries, row.failure == nil {
+                            FeaturedMediaRowPresentation(title: row.displayName, isLoading: row.loadingPlaceholderCount > 0) { size in
+                                ForEach(row.libraries) { library in
+                                    if appModel.accountsProviders.provider(forAccountID: library.accountID) != nil {
+                                        NavigationLink(value: PlozziOSLibraryRoute(library: library.library, accountID: library.accountID)) {
+                                            HomeFeaturedLibraryArtwork(
+                                                library: library, source: viewModel.libraryArtworkSource(for: library), size: size
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
                             }
+                        } else if row.layoutOverride == .featured, row.failure == nil {
+                            PlozziOSFeaturedCollectionRail(
+                                title: row.displayName, items: row.items, isLoading: row.items.isEmpty && row.loadingPlaceholderCount > 0,
+                                pendingRemovalIDs: row.pendingRemovalIDs(handler: appModel.mediaItemActionHandler, revision: watchlistIntentRevision),
+                                appModel: appModel, scope: ObjectIdentifier(viewModel),
+                                coordinator: featuredTrailers, controller: trailerController,
+                                isActive: homeIsFrontmost && homePageIsVisible && !homeIsScrolling, onBrowse: browseAction(for: presentation)
+                            )
                         } else {
-                            PlozziOSHomeLibraryPresentationRow(
+                            PlozziOSHomeRowView(
+                                row: row, appModel: appModel, viewModel: viewModel,
+                                watchlistIntentRevision: watchlistIntentRevision,
+                                watchlistLoadingPlaceholderCount: viewModel.watchlistLoadingPlaceholderCount,
+                                onBrowse: browseAction(for: presentation)
+                            )
+                        }
+                    case let .liveTV(channels):
+                        if presentation.appearance.style == .featured {
+                            HomeFeaturedLiveTVRow(title: presentation.choice.displayName, channels: channels)
+                        } else {
+                            PlozziOSHomeMediaRail(
+                                title: presentation.choice.displayName, items: [],
+                                style: presentation.appearance.style == .poster ? .poster : .landscape,
+                                appModel: appModel, liveChannels: channels,
+                                onNavigationInteraction: viewModel.noteHomeNavigationInteraction
+                            )
+                        }
+                    case let .releases(releases):
+                        let row = UpcomingHomeRow(title: presentation.choice.displayName, releases: releases,
+                                                  layout: presentation.appearance.style, spoilers: appModel.settings.spoilers.settings) {
+                            showingUpcoming = true
+                        }
+                        if presentation.appearance.style == nil || presentation.appearance.style == .featured {
+                            row.modifier(PlozziOSHomeReleasePosition(releases: releases, leadingID: $releasePositions[presentation.id]))
+                        } else {
+                            row
+                        }
+                    case let .library(row):
+                        PlozziOSHomeLibraryPresentationRow(
                             choice: presentation.choice, row: row,
                             appModel: appModel, viewModel: viewModel,
                             coordinator: featuredTrailers, controller: trailerController,
@@ -1009,10 +1045,10 @@ struct PlozziOSHomeView: View {
                             rowBrowser: $rowBrowser, showingHomeCustomization: $showingHomeCustomization
                         )
                         .equatable()
-                        }
                     }
                 }
-                .environment(\.plozzLandscapeTitleLogo, presentation.choice.collectionSection?.titleLogo ?? .off)
+                .environment(\.plozzLandscapeTitleLogo, presentation.appearance.titleLogo)
+                .mediaItemActionContext(.init(isWatchHistoryRow: presentation.isWatchHistoryRow))
                 .environment(\.homeRowEditAction, {
                     viewModel.noteHomeNavigationInteraction()
                     editingHomeRow = PlozziOSHomeRowSettingsRoute(
@@ -1062,7 +1098,9 @@ struct PlozziOSHomeView: View {
                     viewModel.noteHomeNavigationInteraction()
                 }
             }
-            .task(id: heroLoadKey) {
+            .task(id: viewModel.needsLaunchPreparation ? nil : heroLoadKey) {
+                guard !Task.isCancelled, !viewModel.needsLaunchPreparation else { return }
+                seedLaunchHeroIfNeeded()
                 guard !heroLoadKey.isAwaitingSources else { return }
                 await loadHero(from: heroContent)
                 guard !Task.isCancelled else { return }
@@ -1078,6 +1116,18 @@ struct PlozziOSHomeView: View {
     /// only needs coarse updates) or nothing is transitional, to avoid hammering
     /// Seerr with per-title TMDB lookups indefinitely.
     private static let featuredRefreshSlow: Duration = .seconds(20)
+
+    private func heroRequestReadiness(for item: MediaItem) -> PlozziOSHeroRequest.Readiness {
+        if appModel.isOfflineMode || viewModel.rowFailures[.libraries] != nil { return .unavailable }
+        guard viewModel.hasCompletedLiveLoad, heroCompletedLoadKey != nil else { return .checking }
+        guard heroHasCompletedLiveCuration else { return .unavailable }
+        // Launch snapshots clear Seerr status to .unknown. Only a live reply
+        // distinguishes an untracked movie from a failed or pending lookup.
+        guard item.kind == .movie, featuredStatusKey.isActive,
+              heroItems.contains(where: { $0.id == item.id && $0.availability != nil }) else { return .ready }
+        guard completedStatusKey == featuredStatusKey else { return .checking }
+        return confirmedStatusIDs.contains(item.id) ? .ready : .unavailable
+    }
 
     private var featuredStatusKey: HeroStatusRefreshKey {
         HeroStatusRefreshKey(
@@ -1135,7 +1185,10 @@ struct PlozziOSHomeView: View {
         let key = featuredStatusKey
         guard key.isActive, !Task.isCancelled else { return }
         let updates = await appModel.seerService.availabilityUpdates(for: heroItems)
-        guard !Task.isCancelled, key == featuredStatusKey, !updates.isEmpty else { return }
+        guard !Task.isCancelled, key == featuredStatusKey else { return }
+        completedStatusKey = key
+        confirmedStatusIDs = Set(updates.map(\.id))
+        guard !updates.isEmpty else { return }
         let statusByID = Dictionary(
             updates.map { ($0.id, $0) },
             uniquingKeysWith: { _, last in last }
@@ -1491,6 +1544,8 @@ struct PlozziOSHomeView: View {
 
     private func resetHeroScope() {
         heroStatusContext = nil
+        completedStatusKey = nil
+        confirmedStatusIDs = []
         heroRequestStatuses = [:]
         heroRequestStatusSetAt = [:]
         heroEligibility = .unrestricted
@@ -1534,17 +1589,14 @@ struct PlozziOSHomeView: View {
         return Array(items.prefix(settings.maxItems))
     }
 
-    /// Paint the cached rows' hero on the first frame even when no durable hero
-    /// snapshot exists (Continue Watching sources are deliberately excluded from
-    /// that snapshot). Runs when the cached content actually lands — it is NOT
-    /// available at `init`, which is why the constructor seed alone still painted a
-    /// skeleton on the phone — and never overrides a live curation.
-    private func seedHeroFromCachedRowsIfNeeded() {
-        guard heroItems.isEmpty, !viewModel.hasCompletedLiveLoad else { return }
+    /// A cold profile's durable lineup may only become available after init.
+    private func seedLaunchHeroIfNeeded() {
+        guard heroItems.isEmpty, !heroHasCompletedLiveCuration else { return }
         let settings = appModel.settings.hero.effectiveSettings
         guard settings.isActive,
-              let seed = Self.cachedRowHeroSeed(for: settings, content: viewModel.state.value),
-              !seed.isEmpty else { return }
+              let seed = viewModel.cachedHeroItems(for: settings)
+                ?? Self.cachedRowHeroSeed(for: settings, content: viewModel.hasCompletedLiveLoad ? nil : viewModel.state.value)
+        else { return }
         heroItems = HeroDiscoveryStatus.clearingRequestStatus(in: seed)
         heroCuratedConfiguration = HeroConfigurationKey(settings: settings)
         heroCuratedDisabledLibraryKeys = appModel.settings.homeVisibility.visibility.disabledKeys
@@ -1716,9 +1768,11 @@ struct PlozziOSHomeView: View {
         // List records can carry an overview but omit their tagline. Publish only
         // after the full hero metadata is ready, otherwise selecting a slide starts
         // a detail fetch that visibly replaces the overview with the tagline.
-        let enriched = await heroMetadataEnricher.enrich(result.items, preservingPinnedSeries: {
-            heroItems.filter { $0.kind == .series && heroPinnedItemIDs.contains($0.id) }
-        })
+        let enriched = await curator.enrichingLineup(result) { batch in
+            await heroMetadataEnricher.enrich(batch, preservingPinnedSeries: {
+                heroItems.filter { $0.kind == .series && heroPinnedItemIDs.contains($0.id) }
+            })
+        }
         guard !Task.isCancelled else { return }
         let curated = curator.reconcile(
             curator.deduplicating(enriched), settings: settings, watchMutations: pendingMutations
@@ -1846,6 +1900,7 @@ struct PlozziOSHomeView: View {
 }
 
 struct PlozziOSHomeHeroCarousel: View {
+    @Environment(\.plozziOSUsesVerticalToolbar) private var usesVerticalToolbar
     @Environment(\.plozzArtworkPolicy) private var artworkPolicy
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -1877,12 +1932,17 @@ struct PlozziOSHomeHeroCarousel: View {
     /// finger has moved past a small threshold stops a slow horizontal wiggle
     /// from swapping the incoming artwork/text between the previous and next
     /// slide (the "competing options" flicker).
-    @State private var dragTargetID: String?
+    private struct SwipeTarget {
+        let id: String
+        let forward: Bool
+    }
+    @State private var swipeTarget: SwipeTarget?
+    private enum Settlement { case advance, returnToCurrent }
+    @State private var settlement: Settlement?
+    private var transitionInProgress: Bool { settlement != nil }
+    private var transitionTargetID: String? { settlement == .advance ? swipeTarget?.id : nil }
     @State private var rootItems: [String: HeroResolutionCacheEntry] = [:]
     @State private var playTargets: [String: HeroResolutionCacheEntry] = [:]
-    @State private var transitionTargetID: String?
-    @State private var transitionDirection: CGFloat = 0
-    @State private var transitionInProgress = false
     @State private var foregroundVisible = true
     /// Latest hero stage width. A full-width finger drag maps to exactly one
     /// complete transition.
@@ -1893,6 +1953,7 @@ struct PlozziOSHomeHeroCarousel: View {
     let autoAdvanceSeconds: Int
     let onPlay: (MediaItem) -> Void
     var isRequesting: Bool = false
+    var requestReadiness: (MediaItem) -> PlozziOSHeroRequest.Readiness = { _ in .ready }
     var requestStatus: (MediaItem) -> MediaAvailabilityStatus? = { _ in nil }
     var onRequest: ((MediaItem) -> Void)?
     var onOpenSeasonRequests: ((MediaItem) -> Void)?
@@ -1921,7 +1982,8 @@ struct PlozziOSHomeHeroCarousel: View {
             surfaceRole: .home,
             dynamicTypeSize: dynamicTypeSize,
             containerHeight: heroContainerHeight,
-            isRunningOnMac: isRunningOnMac
+            isRunningOnMac: isRunningOnMac,
+            usesVerticalToolbar: usesVerticalToolbar
         )
         let extendsArtwork = PlozziOSHeroMetrics.extendsArtwork(
             style: style,
@@ -1935,10 +1997,7 @@ struct PlozziOSHomeHeroCarousel: View {
             // enters from the opposite edge and settles into place by the same
             // amount — both tracking the finger via `progress`, in either direction.
             let slideTravel = proxy.size.width * 0.35
-            let lockedForward = dragTargetItem.flatMap(isForwardTarget)
-            let slideDir: CGFloat = dragOffset == 0
-                ? transitionDirection
-                : (lockedForward.map { $0 ? -1 : 1 } ?? (dragOffset < 0 ? -1 : 1))
+            let slideDir: CGFloat = swipeTarget?.forward == true ? -1 : 1
             let outgoingX = slideDir * slideTravel * progress
             let incomingX = -slideDir * slideTravel * (1 - progress)
             ZStack {
@@ -2010,7 +2069,7 @@ struct PlozziOSHomeHeroCarousel: View {
 
                     if let provider = provider(for: currentItem) {
                         PlozziOSHomeHeroArtworkLink(item: currentItem, provider: provider)
-                            .disabled(!isFrontmost || transitionInProgress || dragOffset != 0)
+                            .disabled(!isFrontmost || swipeTarget != nil)
                     }
 
                     let rootItem = rootItem(for: currentItem)
@@ -2045,7 +2104,7 @@ struct PlozziOSHomeHeroCarousel: View {
                     // The title swaps at zero opacity. Fade the column, not its
                     // layout: each title's centered badges start in their final positions.
                     .opacity(foregroundVisible ? max(1 - progress * 2, 0) : 0)
-                    .allowsHitTesting(foregroundVisible && !transitionInProgress && dragOffset == 0)
+                    .allowsHitTesting(foregroundVisible && swipeTarget == nil)
                     // Shared with the loading placeholder — see
                     // `PlozziOSHeroForegroundPlacement`.
                     .plozziOSHeroForegroundPlacement(style: style, logoSize: appModel.settings.hero.settings.logoSize)
@@ -2058,10 +2117,14 @@ struct PlozziOSHomeHeroCarousel: View {
                 PlozziOSHorizontalHeroDragGesture(
                     isEnabled: isActive && !transitionInProgress,
                     onChanged: { translation in
-                        if dragTargetID == nil, abs(translation.width) >= 8, items.count > 1 {
-                            dragTargetID = adjacentItem(forward: translation.width < 0)?.id
+                        let forward = translation.width < 0
+                        if swipeTarget == nil, abs(translation.width) >= 8,
+                           let neighbor = adjacentItem(forward: forward) {
+                            swipeTarget = SwipeTarget(id: neighbor.id, forward: forward)
                         }
-                        dragOffset = translation.width
+                        if let swipeTarget {
+                            dragOffset = swipeTarget.forward ? min(translation.width, 0) : max(translation.width, 0)
+                        }
                     },
                     onEnded: { translation, velocity in
                         finishDrag(
@@ -2088,7 +2151,7 @@ struct PlozziOSHomeHeroCarousel: View {
         .overlay {
             PlozziOSHeroPagingControls(
                 itemCount: items.count,
-                isEnabled: isActive && !transitionInProgress && dragOffset == 0,
+                isEnabled: isActive && swipeTarget == nil,
                 onPage: { page(forward: $0) }
             )
         }
@@ -2097,7 +2160,7 @@ struct PlozziOSHomeHeroCarousel: View {
             isActive: isFrontmost
         )
         .overlay(alignment: .topLeading) {
-            if let currentItem, foregroundVisible, !transitionInProgress, dragOffset == 0 {
+            if let currentItem, foregroundVisible, swipeTarget == nil {
                 let attributionSources = appModel.settings.hero.effectiveSettings
                     .discoveryAttributionSources(for: currentItem)
                 if !attributionSources.isEmpty {
@@ -2113,8 +2176,7 @@ struct PlozziOSHomeHeroCarousel: View {
         }
         .trackHeroExposure(
             item: currentItem,
-            isVisible: isFrontmost && pullModel.isVisible && foregroundVisible
-                && !transitionInProgress && dragOffset == 0,
+            isVisible: isFrontmost && pullModel.isVisible && foregroundVisible && swipeTarget == nil,
             scopeID: exposureScopeID,
             onExposure: onItemExposed
         )
@@ -2251,9 +2313,9 @@ struct PlozziOSHomeHeroCarousel: View {
         .onChange(of: autoAdvance) { _, enabled in
             if !enabled { pointerActivity.reset() }
         }
-        // Both slides a committed swipe involves are on screen at once, so both
+        // Both slides a swipe involves are on screen at once, so both
         // are off-limits to a curation folding new media in.
-        .onChange(of: PlozziOSHeroPinnedIDs(selectedItemID, transitionTargetID), initial: true) { _, pinned in
+        .onChange(of: PlozziOSHeroPinnedIDs(selectedItemID, swipeTarget?.id), initial: true) { _, pinned in
             onPinnedItemsChanged(pinned.ids)
         }
         .task(id: currentItem.map { resolutionKey(for: $0) }) {
@@ -2375,7 +2437,7 @@ struct PlozziOSHomeHeroCarousel: View {
                 identitySources: appModel.identityIndex.identitySourcesProvider(item)
               ),
               item.kind == .series,
-              item.providerIDs["Tmdb"] != nil,
+              appModel.seerService.hasRequestIdentity(for: item),
               appModel.seerService.isConfigured,
               scenePhase == .active,
               let onRefreshSeasonRequests else {
@@ -2396,19 +2458,8 @@ struct PlozziOSHomeHeroCarousel: View {
     }
 
     private var dragTargetItem: MediaItem? {
-        if let transitionTargetID {
-            return items.first { $0.id == transitionTargetID }
-        }
-        guard dragOffset != 0, items.count > 1, let dragTargetID else { return nil }
-        return items.first { $0.id == dragTargetID }
-    }
-
-    private func isForwardTarget(_ item: MediaItem) -> Bool? {
-        guard items.count > 1,
-              let targetIndex = items.firstIndex(where: { $0.id == item.id }),
-              let currentIndex = items.firstIndex(where: { $0.id == selectedItemID })
-        else { return nil }
-        return targetIndex == (currentIndex + 1) % items.count
+        guard let swipeTarget else { return nil }
+        return items.first { $0.id == swipeTarget.id }
     }
 
     /// Whether this item's hero backdrop is already decoded and resident.
@@ -2472,6 +2523,10 @@ struct PlozziOSHomeHeroCarousel: View {
         let seasonState = supportsSeasonRequests
             ? seasonRequestState(item)
             : nil
+        if supportsSeasonRequests,
+           seasonRefreshFailed(item) || seasonState?.availability?.hasNothingLeftToRequest(verifiedSeasons: []) == true {
+            return nil
+        }
         return PlozziOSHeroRequest(
             cta: MediaItem.heroCTA(
                 availability: availability,
@@ -2486,6 +2541,7 @@ struct PlozziOSHomeHeroCarousel: View {
             isRequesting: isRequesting,
             actingName: appModel.activeSeerrRequestActingName,
             onRequest: onRequest,
+            readiness: requestReadiness(item),
             seasonAvailability: seasonState?.availability,
             onOpenSeasonRequests: (supportsSeasonRequests ? onOpenSeasonRequests : nil)
                 .map { handler in { handler(item) } }
@@ -2624,7 +2680,8 @@ struct PlozziOSHomeHeroCarousel: View {
     }
 
     private func page(forward: Bool) {
-        beginTransition(forward: forward)
+        guard swipeTarget == nil, let target = adjacentItem(forward: forward) else { return }
+        beginTransition(forward: forward, target: target)
     }
 
     private func adjacentItem(forward: Bool) -> MediaItem? {
@@ -2639,18 +2696,20 @@ struct PlozziOSHomeHeroCarousel: View {
     }
 
     private func finishDrag(translation: CGSize, velocity: CGSize) {
+        guard !transitionInProgress, let swipeTarget else { return }
         let projectedWidth = translation.width + (velocity.width * 0.15)
         let shouldCommit = abs(translation.width) >= stageWidth * 0.18
             || abs(projectedWidth) >= stageWidth * 0.28
         let forward = translation.width < 0
-        let target = dragTargetItem
-        let directionMatches = target.flatMap(isForwardTarget).map { $0 == forward } ?? false
-        guard abs(translation.width) > abs(translation.height) * 1.2,
-              shouldCommit, let target, directionMatches else {
+        guard isActive, abs(translation.width) > abs(translation.height) * 1.2,
+              shouldCommit, let target = dragTargetItem, swipeTarget.forward == forward else {
+            settlement = .returnToCurrent
             withAnimation(.easeOut(duration: 0.2)) {
                 dragOffset = 0
+            } completion: {
+                self.swipeTarget = nil
+                settlement = nil
             }
-            dragTargetID = nil
             return
         }
         beginTransition(
@@ -2663,15 +2722,11 @@ struct PlozziOSHomeHeroCarousel: View {
     private func beginTransition(
         forward: Bool,
         releaseVelocity: CGFloat? = nil,
-        target explicitTarget: MediaItem? = nil
+        target: MediaItem
     ) {
-        guard isActive, !transitionInProgress,
-              let target = explicitTarget ?? adjacentItem(forward: forward) else {
-            return
-        }
-        transitionInProgress = true
-        transitionDirection = isForwardTarget(target).map { $0 ? -1 : 1 } ?? (forward ? -1 : 1)
-        transitionTargetID = target.id
+        guard isActive, !transitionInProgress else { return }
+        swipeTarget = SwipeTarget(id: target.id, forward: forward)
+        settlement = .advance
         HeroArtDiagnostics.emit(
             "slide BEGIN from=\(currentItem?.title ?? "?") to=\(target.title) "
             + "forward=\(forward) "
@@ -2707,12 +2762,10 @@ struct PlozziOSHomeHeroCarousel: View {
             transaction.disablesAnimations = true
             withTransaction(transaction) {
                 selectedItemID = target.id
-                transitionTargetID = nil
-                transitionDirection = 0
                 dragOffset = 0
-                dragTargetID = nil
+                swipeTarget = nil
                 foregroundVisible = false
-                transitionInProgress = false
+                settlement = nil
             }
             HeroArtDiagnostics.emit(
                 "slide COMMIT now=\(target.title) "
@@ -3123,8 +3176,8 @@ private struct PlozziOSHorizontalHeroDragGesture:
     }
 }
 
-/// The slides on screen at once: the fronted one, and the one a committed swipe
-/// is landing on. Equatable so the hero only reports a change when the pair
+/// The slides on screen at once: the fronted one and its swipe target.
+/// Equatable so the hero only reports a change when the pair
 /// genuinely moves.
 private struct PlozziOSHeroPinnedIDs: Equatable {
     let ids: Set<String>
@@ -3316,6 +3369,7 @@ private struct PlozziOSHomeRowFailure: View {
             MediaRowStatusContent(message: error.userMessage, symbol: "exclamationmark.triangle") {
                 EmptyView()
             } actions: {
+                ProfileUnlockButton(error)
                 ContentFailureActions(report: report) {
                     Task { await viewModel.load(showLoadingState: false) }
                 }
@@ -3377,7 +3431,8 @@ struct PlozziOSHomeLibraryPresentationRow: View, Equatable {
             )
         } else if row.collectionCardStyle == .featured {
             PlozziOSFeaturedCollectionRail(
-                row: row, appModel: appModel, scope: ObjectIdentifier(viewModel),
+                title: section.displayName, items: section.items, isLoading: row.isLoading, browseItem: row.browseItem,
+                appModel: appModel, scope: ObjectIdentifier(viewModel),
                 coordinator: coordinator, controller: controller, isActive: isActive, onBrowse: onBrowse
             )
         } else {
@@ -3407,7 +3462,8 @@ struct PlozziOSHomeRowView: View {
         if row.kind == .continueWatching {
             return appModel.settings.homeVisibility.continueWatchingLayout.cardStyle
         }
-        return row.kind == .libraries || row.style == .landscape ? .landscape : .poster
+        if row.kind == .libraries { return row.layoutOverride == .poster ? .poster : .landscape }
+        return row.style == .landscape ? .landscape : .poster
     }
 
     private var refreshStatus: MediaRowRefreshStatus? {
@@ -3460,13 +3516,13 @@ struct PlozziOSHomeRowView: View {
                     items: row.items,
                     style: cardStyle,
                     appModel: appModel,
-                    usesPersonalVideoLayout: row.kind == .recentlyAdded,
+                    usesPersonalVideoLayout: row.kind == .recentlyAdded && row.layoutOverride == nil,
                     interaction: row.playsOnSelect(
                         continueWatchingAction: appModel.settings.homeVisibility.continueWatchingAction
                     ) ? .play : .openDetail,
                     showsResumeChip: row.kind == .continueWatching,
                     prefetchesArtwork: row.kind == .continueWatching,
-                    pendingRemovalIDs: pendingWatchlistRemovalIDs,
+                    pendingRemovalIDs: row.pendingRemovalIDs(handler: appModel.mediaItemActionHandler, revision: watchlistIntentRevision),
                     loadingPlaceholderCount: row.kind == .watchlist
                         ? watchlistLoadingPlaceholderCount
                         : 0,
@@ -3482,19 +3538,6 @@ struct PlozziOSHomeRowView: View {
             }
         }
         .environment(\.mediaRowRefreshStatus, refreshStatus)
-    }
-
-    private var pendingWatchlistRemovalIDs: Set<String> {
-        _ = watchlistIntentRevision
-        guard row.kind == .watchlist else { return [] }
-        return Set(
-            row.items.lazy
-                .filter {
-                    appModel.mediaItemActionHandler
-                        .isActivelyRemovingFromWatchlist($0)
-                }
-                .map(\.stablePresentationID)
-        )
     }
 
     private func libraryRow(viewport: CGFloat) -> some View {
@@ -3518,8 +3561,9 @@ struct PlozziOSHomeRowView: View {
                                 library: library,
                                 artworkSource: viewModel.libraryArtworkSource(for: library),
                                 width: PlozziOSMediaLayout.libraryWidth(
-                                    in: viewport, metrics: metrics, sizeClass: horizontalSizeClass, cardStyle: artworkStyle
-                                )
+                                    in: viewport, metrics: metrics, sizeClass: horizontalSizeClass, cardStyle: artworkStyle,
+                                    isPoster: cardStyle == .poster
+                                ), isPoster: cardStyle == .poster
                             )
                         }
                         .buttonStyle(.plain)
@@ -3541,7 +3585,11 @@ struct PlozziOSHomeRowView: View {
 }
 
 private struct PlozziOSFeaturedCollectionRail: View {
-    let row: HomeLibrarySectionGroup.Row
+    let title: Text
+    let items: [MediaItem]
+    let isLoading: Bool
+    var browseItem: MediaItem?
+    var pendingRemovalIDs: Set<String> = []
     let appModel: PlozziOSAppModel
     let scope: ObjectIdentifier
     let coordinator: FeaturedTrailerCoordinator
@@ -3553,18 +3601,19 @@ private struct PlozziOSFeaturedCollectionRail: View {
 
     var body: some View {
         FeaturedMediaRow(
-            title: row.section.displayName, items: row.section.items, scope: scope,
+            title: title, items: items, scope: scope,
             coordinator: coordinator, controller: controller,
             settings: appModel.settings.heroBackground.settings,
             resolver: appModel.heroTrailerResolver(),
             isActive: isActive && selection == nil && artworkSelection == nil,
             spoilers: appModel.settings.spoilers.settings,
-            onSeeAll: row.browseItem.map { item in { selection = item } },
+            pendingRemovalIDs: pendingRemovalIDs,
+            onSeeAll: browseItem.map { item in { selection = item } },
             onSelect: { selection = $0 }
         )
         .artworkNavigation { artworkSelection = .init(item: $0, source: $1) }
         .browsingRow(onBrowse)
-        .loading(row.isLoading)
+        .loading(isLoading)
         .navigationDestination(item: $artworkSelection) { route in
             PlozziOSHomeCardDetail(
                 item: route.item,
@@ -3707,7 +3756,7 @@ struct PlozziOSHomeMediaRail: View {
                 ForEach(liveChannels) { channel in
                     HomeLiveTVCard(
                         channel: channel,
-                        width: metrics.landscapeWidth
+                        width: style == .poster ? metrics.posterWidth : metrics.landscapeWidth, isPoster: style == .poster
                     )
                     .padding(.horizontal, cardStyle == .framed ? metrics.cardInset : metrics.borderlessCardSideMargin)
                 }
@@ -3930,6 +3979,32 @@ private struct PlozziOSHomePlayButton<Label: View, Fallback: View>: View {
     }
 }
 
+struct PlozziOSRowBrowser: View {
+    let browser: HomeRowBrowseModel
+    let appModel: PlozziOSAppModel
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.plozziOSIsRunningOnMac) private var isRunningOnMac
+
+    var body: some View {
+        let density = appModel.settings.density.density
+        HomeRowBrowseView(
+            model: browser,
+            columns: browser.style == .landscape
+                ? density.iOSLandscapeGridColumns(horizontalSizeClass: horizontalSizeClass, isRunningOnMac: isRunningOnMac)
+                : density.iOSPosterGridColumns(horizontalSizeClass: horizontalSizeClass, isRunningOnMac: isRunningOnMac)
+        ) { item in
+            PlozziOSHomeMediaCard(
+                item: item, isLandscape: browser.style == .landscape,
+                provider: item.sourceAccountID.flatMap { appModel.accountsProviders.provider(forAccountID: $0) }
+            )
+        }
+        .environment(\.plozzMetrics, PlozziOSMediaLayout.metrics(
+            density: density, dynamicTypeSize: dynamicTypeSize, isRunningOnMac: isRunningOnMac
+        ))
+    }
+}
+
 struct PlozziOSHomeMediaCard: View {
     #if DEBUG
     static var routingResolutionCount = 0
@@ -4068,6 +4143,7 @@ struct PlozziOSHomeLibraryCard: View {
     let library: AggregatedLibrary?
     let artworkSource: LibraryArtworkSource?
     let width: CGFloat
+    var isPoster = false
 
     var body: some View {
         Group {
@@ -4108,7 +4184,7 @@ struct PlozziOSHomeLibraryCard: View {
                     Rectangle().fill(palette.fill)
                 }
             }
-            .frame(width: width, height: width * 0.6)
+            .frame(width: width, height: width * (isPoster ? 1.5 : 0.6))
             .clipShape(
                 RoundedRectangle(
                     cornerRadius: metrics.landscapeArtworkCornerRadius,

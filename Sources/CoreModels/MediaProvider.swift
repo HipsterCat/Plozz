@@ -18,6 +18,9 @@ public protocol MediaProvider: Sendable {
     /// The authenticated session this provider is bound to.
     var session: UserSession { get }
 
+    /// Profile-bound read projection. This does not grant any write capability.
+    var trackerWatchHistory: TrackerWatchHistory? { get }
+
     /// Catalog/search cards may expose one external ID but omit the other
     /// namespaces needed to match a title across providers. Fetch full details
     /// before publishing those cards as complete identity-index/search evidence.
@@ -43,6 +46,8 @@ public protocol MediaProvider: Sendable {
     func libraries() async throws -> [MediaLibrary]
 
     /// "Continue Watching" — resumable items and the provider's next-up episodes.
+    /// Mark `MediaItem.isServerWatchHistoryMember` only for cards returned in the
+    /// viewer's server-owned history feed, never for a local resume record alone.
     /// `Int.max` requests the complete feed; network providers must page with
     /// bounded request sizes rather than send that value as a server limit.
     func continueWatching(limit: Int) async throws -> [MediaItem]
@@ -106,6 +111,14 @@ public protocol MediaProvider: Sendable {
     /// hand a trailer straight to the player like any other leaf. Empty when the
     /// backend has no (playable) trailer for the item.
     func trailers(for itemID: String) async throws -> [MediaItem]
+
+    /// Trailers attached to this movie that can play without leaving the player.
+    func cinemaTrailers(for itemID: String) async throws -> [MediaItem]
+
+    /// Server-selected clips in presentation order, excluding the main feature.
+    /// Resolve library membership when sparse trailer metadata would otherwise
+    /// cross a profile's hidden-library boundary.
+    func cinemaPreviews(for item: MediaItem, trailerCount: Int, requiresLibraryID: Bool) async throws -> [CinemaPreview]
 
     /// Local, playable bonus videos attached to an item.
     ///
@@ -234,6 +247,9 @@ public protocol MediaProvider: Sendable {
     /// guard against stale responses, so this need only perform a single query.
     func search(query: String, limit: Int) async throws -> [MediaItem]
 
+    /// True only when a keystroke cannot trigger network search or catalog synchronization.
+    var searchesOnDevice: Bool { get }
+
     /// Search, **excluding** the given libraries — used to keep **app-wide
     /// disabled** libraries out of Search results. `disabledLibraryIDs` are the
     /// provider-local library ids the user turned off app-wide; an empty array
@@ -245,6 +261,10 @@ public protocol MediaProvider: Sendable {
     /// that can't (Jellyfin) scope the query to the *remaining enabled* libraries
     /// and tag results. The default ignores the exclusions (safe fail-open).
     func search(query: String, limit: Int, excludingLibraries disabledLibraryIDs: [String]) async throws -> [MediaItem]
+
+    /// Interactive Search may also retrieve titles credited to a matching person.
+    /// Return the matching native credits in `people` and keep the same library scope.
+    func searchIncludingCredits(query: String, limit: Int, excludingLibraries disabledLibraryIDs: [String]) async throws -> MediaSearchPage
 
     // MARK: Playback
 
@@ -524,6 +544,17 @@ public enum MediaProviderURLIdentity {
 // doubles) inherit safe no-ops, so adding the capability never forces every
 // conformer to implement it.
 public extension MediaProvider {
+    var trackerWatchHistory: TrackerWatchHistory? { nil }
+
+    func projectingWatchHistory(_ item: MediaItem) -> MediaItem {
+        trackerWatchHistory?.project(item) ?? item
+    }
+
+    @MainActor package var projectedWatchRevision: UInt64? {
+        guard let trackerWatchHistory, trackerWatchHistory.enabled else { return nil }
+        return trackerWatchHistory.revision
+    }
+
     func episodes(inSeason seasonID: String, ofSeries seriesID: String) async throws -> [MediaItem] {
         try await children(of: seasonID)
     }
@@ -672,13 +703,20 @@ public extension MediaProvider {
     /// Default: no person records to search by name.
     func person(named name: String) async throws -> MediaPerson? { nil }
 
-    /// Default: ignore the exclusions and run the unscoped search. Providers that
-    /// can attribute results to a library (Plex `librarySectionID`) or scope the
-    /// query (Jellyfin `ParentId`) override this; everyone else inherits this
-    /// pass-through, so enabling app-wide "disable" only affects Search where the
-    /// provider can actually honour it.
+    var searchesOnDevice: Bool { false }
+
+    func searchIncludingCredits(query: String, limit: Int, excludingLibraries disabledLibraryIDs: [String]) async throws -> MediaSearchPage {
+        let titles = try await search(query: query, limit: limit, excludingLibraries: disabledLibraryIDs)
+        return MediaSearchPage(candidates: titles, query: LibrarySearchQuery(query), limit: limit)
+    }
+
+    /// Providers with scoped server queries can filter before retrieval. A sparse
+    /// unscoped row cannot prove membership when a library is explicitly excluded.
     func search(query: String, limit: Int, excludingLibraries disabledLibraryIDs: [String]) async throws -> [MediaItem] {
-        try await search(query: query, limit: limit)
+        let hits = try await search(query: query, limit: limit)
+        guard !disabledLibraryIDs.isEmpty else { return hits }
+        let disabled = Set(disabledLibraryIDs)
+        return hits.filter { $0.libraryID.map { !disabled.contains($0) } ?? false }
     }
 
     func remoteSubtitleSearch(itemID: String, language: String, preference: SubtitleSearchPreference) async throws -> [RemoteSubtitle] { [] }
@@ -736,6 +774,14 @@ public extension MediaProvider {
     /// trailers, Plex extras) override this; test doubles and other conformers
     /// inherit the safe empty result, so adding the capability stays additive.
     func trailers(for itemID: String) async throws -> [MediaItem] { [] }
+    func cinemaTrailers(for itemID: String) async throws -> [MediaItem] {
+        try await trailers(for: itemID).filter { !$0.isYouTubeTrailer && !$0.opensExternalSource }
+    }
+    func cinemaPreviews(for item: MediaItem, trailerCount: Int, requiresLibraryID: Bool) async throws -> [CinemaPreview] { [] }
+
+    func cinemaPreviews(for item: MediaItem, trailerCount: Int) async throws -> [CinemaPreview] {
+        try await cinemaPreviews(for: item, trailerCount: trailerCount, requiresLibraryID: false)
+    }
 
     /// Default: no attached local extras.
     func extras(for itemID: String) async throws -> [MediaExtra] { [] }
@@ -792,6 +838,10 @@ public struct PageRequest: Equatable, Sendable {
         collectionPresentation == .serverDefault && sort.field == .name && filters.isEmpty
     }
 
+    package var usesWatchHistory: Bool {
+        [.unwatched, .inProgress].contains(filters.filter) || [.progress, .plays, .lastPlayed].contains(sort.field)
+    }
+
     public func usesServerCollections(for kind: MediaItemKind) -> Bool {
         kind == .movie && allowsServerCollections
     }
@@ -830,6 +880,8 @@ public enum SortField: String, CaseIterable, Codable, Sendable {
     case name
     /// When the item was added to the library.
     case dateAdded
+    /// When the newest addition among a series' episodes entered the library.
+    case lastEpisodeDateAdded
     /// The item's original release/premiere date.
     case releaseDate
     /// Audience/community score.
@@ -862,6 +914,11 @@ public enum SortField: String, CaseIterable, Codable, Sendable {
                 "sortField.dateAdded",
                 defaultValue: "Date Added",
                 comment: "Library sort menu option."
+            )
+        case .lastEpisodeDateAdded:
+            return LocalizedStringResource(
+                "sortField.lastEpisodeDateAdded", defaultValue: "Last Episode Date Added",
+                comment: "Sort shows by when an episode was last added to the library, not by air date."
             )
         case .releaseDate:
             return LocalizedStringResource(

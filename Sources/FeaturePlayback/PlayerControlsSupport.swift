@@ -76,7 +76,7 @@ struct ScrubBar: View {
             // curve, while the cluster carrying it translated on the reveal's spring.
             // A thin line growing about its centre while sliding reads as arriving
             // from the wrong direction entirely.
-            let focused = model.controlsVisible && (!model.controlBarVisible || model.controlBar.infoCardOpen)
+            let focused = (model.controlsVisible || model.showsJumpTimeline) && (!model.controlBarVisible || model.controlBar.infoCardOpen)
             let barHeight = focused ? Self.focusedBarHeight : Self.restingBarHeight
             let knobWidth: CGFloat = focused ? 8 : 4
             let knobHeight: CGFloat = focused ? (model.isScrubbing ? 40 : 32) : barHeight
@@ -99,7 +99,8 @@ struct ScrubBar: View {
                 }
                 .mask {
                     PlayerSkipMarkerTrack(
-                        segments: model.skipSegments.segments, duration: model.duration, height: barHeight,
+                        segments: model.skipSegments.segments, duration: model.timelineDuration, height: barHeight,
+                        clipDurations: model.timelineClipDurations,
                         minimumSectionWidth: Self.focusedBarHeight,
                         restingHeight: Self.restingBarHeight
                     )
@@ -111,7 +112,7 @@ struct ScrubBar: View {
                     .offset(x: knobX - knobWidth / 2)
                     .shadow(radius: 4)
 
-                if model.isScrubbing && model.hasPreviewFrame {
+                if model.isScrubbing && model.hasPreviewFrame && model.currentClipTime(at: model.scrubSeconds) != nil {
                     thumbnailPreview(width: width, knobX: knobX)
                         .transition(.thumbnailDismiss)
                 }
@@ -186,7 +187,7 @@ struct PlayerTimelineTimes: View {
 
     var body: some View {
         PlayerClockTimeline(
-            model: model, enabled: model.timelineClock.isEnabled && !model.isScrubbing,
+            model: model, enabled: model.timelineClock.isEnabled && !model.isScrubbing && !model.showsJumpTimeline,
             paused: !model.controlsVisible
         ) { clock in
             labels(clock: clock)
@@ -198,7 +199,7 @@ struct PlayerTimelineTimes: View {
             model: model,
             curLabel: clock?.current ?? PlayerControls.timeLabel(model.displaySeconds),
             remLabel: clock.map { $0.endTime ?? "--:--" }
-                ?? ("-" + PlayerControls.timeLabel(max(0, model.duration - model.displaySeconds))),
+                ?? ("-" + PlayerControls.timeLabel(max(0, model.timelineDuration - model.displaySeconds))),
             showsClock: clock != nil
         )
         .equatable()

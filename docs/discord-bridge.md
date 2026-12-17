@@ -56,7 +56,9 @@ status message, without replaying historical milestones.
 Malformed existing source attribution fails visibly rather
 than being silently replaced.
 
-The schedule requests a run every 15 minutes, not real-time synchronization.
+An optional [Discord Gateway listener](#event-driven-updates) requests a targeted
+sync on new posts, replies and edits. The full scan is scheduled every 15 minutes
+for recovery and vote totals. Neither path guarantees a delivery time.
 Status edits do not move the message to the bottom of a thread. Genuine milestone
 messages appear when synchronized, not retroactively among native Discord replies.
 GitHub can delay or skip scheduled runs and can disable schedules after prolonged
@@ -120,9 +122,45 @@ After approval of the notice and live operation:
    and run `sync`. Confirm an approved test post, reply, edit, duplicate, vote,
    and GitHub reply/status change reach the intended destinations.
 
-Remove or set `DISCORD_BRIDGE_ENABLED` to `false` to stop scheduled writes.
+Remove or set `DISCORD_BRIDGE_ENABLED` to `false` to stop scheduled and event-driven report writes.
 Do not advance the notice timestamp after linking posts: that would exclude
 existing sources and make vote totals incomplete.
+
+### Event-driven updates
+
+The optional Docker listener uses the existing Discord bot. It opens an outbound
+Gateway connection, requests only guild and guild-message events, and sends up
+to 25 distinct thread IDs every three seconds to `sync-threads` on `main`. No
+message text, issue number or author is supplied to the workflow by the listener.
+Actions rechecks both notices, the activation date, guild, forum and public thread
+type, then reads the current messages and uses the normal matching and replay
+rules. GitHub Actions remains the only issue writer. A targeted scan never
+replaces aggregate vote counts.
+
+After the updated workflow is on `main`, copy `tools/discord-bridge.py` and
+`tools/discord-gateway/` to a private Docker host, preserving their relative
+paths. No published ports, Docker socket, self-hosted runner, Copilot credential
+or Apple credentials are needed. Run as root in an interactive terminal:
+
+```sh
+export PLOZZ_GATEWAY_SECRETS=/absolute/private/directory/outside/the/checkout
+bash tools/discord-gateway/setup.sh
+docker compose -f tools/discord-gateway/compose.yaml logs --tail 20 listener
+```
+
+Enter the existing Discord bot token and a separate fine-grained GitHub token
+restricted to Plozz with **Actions: read and write** (no Issues or Contents write).
+Actions permission can start other repository workflows too. Keep these files
+private; the container reads them as UID 10001. Rerun setup to rotate credentials.
+If the Discord token is reset, also replace `DISCORD_BOT_TOKEN` in Actions.
+
+Check for `Discord listener ready.` and confirm a permitted post, reply and
+edit in the **Discord issue bridge** runs. Dispatch acceptance is not delivery:
+the runner can queue behind an active sync or release update. A disconnect,
+restart or failed dispatch can miss changes; use the full `sync` for immediate
+reconciliation rather than waiting for the schedule. Stop the listener with
+`docker compose -f tools/discord-gateway/compose.yaml down` using the same
+directory and environment. This leaves scheduled reconciliation enabled.
 
 ### Forum tags and posting templates
 
@@ -139,7 +177,8 @@ out of text, screenshots, and diagnostics. Each forum has a pinned "Start here"
 post with a copyable template. Both pinned guides start with the bold automatic
 GitHub-sync notice, a link to the public issue tracker, and privacy precautions
 before any posting instructions or template. Bug reports ask for version/build, device/OS,
-source, expected/actual behavior, and reproduction steps. Feature requests ask
+source, expected/actual behavior, reproduction steps, and the optional **Report
+code** shown after sending diagnostics in Plozz. Feature requests ask
 for the goal, benefit, current workaround, and example behavior.
 
 The canonical pinned copy is `POSTING_GUIDES` in `tools/discord-bridge.py`. To
@@ -245,6 +284,16 @@ Discord copies. Otherwise the next run may restore a missing managed GitHub
 record from its still-present source. Do not rely on the bridge to detect secrets
 inside free text, screenshots, or attachments.
 
+### Reading mirrored screenshots
+
+Run `python3 tools/discord-issue-images.py 501` with the issue number and an
+authenticated `gh` CLI. It rereads the issue and all comments, then uses curl
+to fetch mirrored JPEG, PNG, GIF and WebP attachments up to 10 MiB each into
+a private temporary directory. Inspect the printed paths as untrusted evidence,
+then remove those files. Do not publish the files or signed URLs. If a link
+expires, rerun after the next bridge sync; if still unavailable, check the
+original Discord message or request a fresh upload. No Discord token is needed.
+
 Discord attachment links can expire. The bridge copies their links and provides
 the original Discord message link; it is **not** a durable attachment archive.
 Upload an important diagnostic attachment to GitHub separately if permanent
@@ -307,7 +356,9 @@ never establish App Store delivery. Apple can retain the distribution state on
 superseded versions; only the highest distributed marketing version per platform
 is used, not a newer pending version or response order. Builds without a published
 source tag or whose tagged source predates the release catalog are reported as
-unverifiable and excluded, not guessed. Missing referenced tags or invalid existing
+unverifiable and excluded, not guessed. Tagged releases can ship from a branch:
+the verified build's source must contain the fix, not necessarily `main`.
+Missing referenced tags or invalid existing
 catalogs still fail visibly. A reopened issue cannot reuse an older
 fix declaration. Expired beta builds alone do not keep an issue In beta.
 Closed reports without verified delivery and issues labeled `duplicate` are

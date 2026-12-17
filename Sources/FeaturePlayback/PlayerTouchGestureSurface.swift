@@ -12,6 +12,7 @@ public struct PlayerTouchGestureSurface: UIViewRepresentable {
     let levelsEnabled: Bool
     // Playback lifetime only: temporary gesture suppression must not restore brightness.
     let isActive: Bool
+    let hidesPointer: Bool
     let canSeek: Bool
     let canBoost: Bool
     let canZoom: Bool
@@ -29,6 +30,7 @@ public struct PlayerTouchGestureSurface: UIViewRepresentable {
     public init(
         state: PlayerTouchGestureState, shortcutsEnabled: Bool,
         levelsEnabled: Bool = false, isActive: Bool = true,
+        hidesPointer: Bool = false,
         canSeek: Bool, canBoost: Bool, canZoom: Bool,
         shortcutExclusion: CGRect? = nil,
         onTap: @escaping () -> Void,
@@ -41,6 +43,7 @@ public struct PlayerTouchGestureSurface: UIViewRepresentable {
         self.shortcutsEnabled = shortcutsEnabled
         self.levelsEnabled = levelsEnabled
         self.isActive = isActive
+        self.hidesPointer = hidesPointer
         self.canSeek = canSeek
         self.canBoost = canBoost
         self.canZoom = canZoom
@@ -73,8 +76,9 @@ public struct PlayerTouchGestureSurface: UIViewRepresentable {
     }
 
     @MainActor
-    public final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+    public final class Coordinator: NSObject, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
         private var owner: PlayerTouchGestureSurface
+        private weak var pointer: UIPointerInteraction?
         private var pendingTap: Task<Void, Never>?
         private var pendingDirection: PlayerTouchSkipDirection?
         private var lastTapAt: TimeInterval = 0
@@ -96,6 +100,11 @@ public struct PlayerTouchGestureSurface: UIViewRepresentable {
         }
 
         func install(in view: UIView) {
+            if ProcessInfo.processInfo.isiOSAppOnMac {
+                let interaction = UIPointerInteraction(delegate: self)
+                view.addInteraction(interaction)
+                pointer = interaction
+            }
             let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
             hold.addTarget(self, action: #selector(held(_:)))
             hold.minimumPressDuration = 1
@@ -118,8 +127,14 @@ public struct PlayerTouchGestureSurface: UIViewRepresentable {
             update(owner)
         }
 
+        public func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+            owner.hidesPointer ? .hidden() : nil
+        }
+
         func update(_ owner: PlayerTouchGestureSurface) {
+            let pointerChanged = self.owner.hidesPointer != owner.hidesPointer
             self.owner = owner
+            if pointerChanged { pointer?.invalidate() }
             let enabled = owner.shortcutsEnabled && owner.isActive && !UIAccessibility.isVoiceOverRunning
             hold.isEnabled = enabled && owner.canBoost
             pinch.isEnabled = enabled && owner.canZoom
@@ -381,8 +396,12 @@ public struct PlayerTouchGestureFeedbackView: View {
     public init(state: PlayerTouchGestureState) { self.state = state }
 
     public var body: some View {
+        // Keep the meter's layout while idle so its exit doesn't jump inwards.
+        let meterLayout = state.skip == nil && state.boostRate == nil
+            && (state.level == nil || state.level?.value != nil)
         PlayerTouchGestureFeedbackContent(state: state, reduceMotion: reduceMotion)
-            .modifier(WindowSafeAreaPadding())
+            .modifier(WindowSafeAreaPadding(centeredControlHeight: meterLayout
+                ? PlayerTouchLevelMeter.height + 2 * PlayerTouchLevelMeter.maximumStretch : nil))
     }
 }
 
@@ -470,6 +489,8 @@ struct PlayerTouchGestureFeedbackContent: View {
 }
 
 private struct PlayerTouchLevelMeter: View {
+    static let height: CGFloat = 156
+    static let maximumStretch: CGFloat = 20
     let kind: PlayerTouchLevel
     let value: Double
     let overshoot: Double
@@ -479,8 +500,8 @@ private struct PlayerTouchLevelMeter: View {
     let onFrameChange: (CGRect) -> Void
 
     var body: some View {
-        let stretch = reduceMotion ? 0 : 20 * (overshoot / (abs(overshoot) + 80))
-        let height = 156 + abs(stretch)
+        let stretch = reduceMotion ? 0 : Self.maximumStretch * (overshoot / (abs(overshoot) + 80))
+        let height = Self.height + abs(stretch)
         let width: Double = isDirectInteraction ? 44 : 32
         ZStack(alignment: .bottom) {
             PlayerScrubTrackSurface(height: height)
@@ -492,11 +513,11 @@ private struct PlayerTouchLevelMeter: View {
                     Rectangle().frame(height: height * value)
                 }
         }
-        .frame(width: width * 156 / height, height: height)
+        .frame(width: width * Self.height / height, height: height)
         .clipShape(Capsule())
         .offset(y: -stretch / 2)
-        .frame(width: width, height: 156)
-        .frame(width: 44, height: 156, alignment: kind == .brightness ? .leading : .trailing)
+        .frame(width: width, height: Self.height)
+        .frame(width: 44, height: Self.height, alignment: kind == .brightness ? .leading : .trailing)
         .animation(
             .spring(response: 0.35, dampingFraction: 0.72),
             value: animationPhase

@@ -13,6 +13,23 @@ import XCTest
 
 @MainActor
 final class ProfileSelectionPerformanceTests: XCTestCase {
+    func testPlayerCircadianModelSurvivesOnlySameProfileRefresh() throws {
+        let suite = "CircadianRefresh.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = PlozziOSAppModel(
+            appAdmissionStore: AppAdmissionStore(defaults: defaults),
+            accountStore: AccountStore(secureStore: InMemorySecureStore()), profileStore: ProfileStore(defaults: defaults)
+        )
+        let player = app.settings.nightShift
+        app.refreshActiveProfileSettings()
+        XCTAssertTrue(app.settings.nightShift === player)
+        let other = app.profiles.add(name: "Other", activeAccountIDs: []).id
+        defer { removeOwnedProfileSettings([other]) }
+        app.selectProfile(other)
+        XCTAssertFalse(app.settings.nightShift === player)
+    }
+
     func testPerformanceLibrarySelectionWithAppShell() async throws {
         try PerformanceProbe.requireEnabled()
         try await exerciseLibrarySelectionWithAppShell(measuring: true)
@@ -53,8 +70,9 @@ final class ProfileSelectionPerformanceTests: XCTestCase {
         }
         app.accountsProviders.tokenResolver = { _ in "fixture" }
         app.accountsProviders.reloadAccounts()
-        app.saveProfile(.init(id: nil, name: "Library choices", avatarSymbol: "person.fill", colorIndex: 0))
-        let profileID = app.profiles.activeProfileID
+        let profileID = app.profiles.add(name: "Library choices", activeAccountIDs: app.accounts.map(\.id),
+                                         isAwaitingSetup: true).id
+        app.selectProfile(profileID)
         let setupDeadline = ContinuousClock.now + .seconds(3)
         while app.profileOnboardingStep != .libraries, ContinuousClock.now < setupDeadline {
             try await Task.sleep(for: .milliseconds(20))
@@ -113,11 +131,17 @@ final class ProfileSelectionPerformanceTests: XCTestCase {
             }
             defer { heartbeat.cancel() }
             for enabled in [false, true, false, true] {
-                let control = try XCTUnwrap(switches(setupController().view).min {
-                    $0.convert($0.bounds, to: window).minY < $1.convert($1.bounds, to: window).minY
-                })
-                control.setOn(enabled, animated: false)
-                control.sendActions(for: .valueChanged)
+                if enabled {
+                    // Removing a source removes its row. Restore the fixture's
+                    // membership, not the next server's visible switch.
+                    app.setAccount("shell-0", enabled: true, for: profileID)
+                } else {
+                    let control = try XCTUnwrap(switches(setupController().view).min {
+                        $0.convert($0.bounds, to: window).minY < $1.convert($1.bounds, to: window).minY
+                    })
+                    control.setOn(false, animated: false)
+                    control.sendActions(for: .valueChanged)
+                }
                 XCTAssertEqual(app.activeAccountIDs(for: profileID).contains("shell-0"), enabled)
                 try await Task.sleep(for: .milliseconds(400))
             }

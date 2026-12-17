@@ -18,6 +18,30 @@ private final class PlayerSupportFocusController<Content: View>: UIHostingContro
 
 @MainActor
 final class PlaybackSettingsHostedTests: XCTestCase {
+    func testSentDiagnosticCodeIsReadableOnTVWithoutMobileActions() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let reference = DiagnosticReference()
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView:
+            SettingsPanel(title: "Send Diagnostics") {
+                DiagnosticSubmissionStatus(result: .sent(reference))
+            }
+            .frame(width: SettingsFormMetrics.pageWidth)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .environment(\.themePalette, .dark)
+            .environment(\.locale, Locale(identifier: "en_US"))
+            .preferredColorScheme(.dark)
+        )
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKeyAndVisible() }
+        let text = try visibleText(in: window, attachment: "tv-diagnostic-code")
+        XCTAssertTrue(text.contains("Report code"), text)
+        XCTAssertTrue(text.contains("Include this code in your bug report."), text)
+        XCTAssertFalse(text.contains("GitHub"), text)
+    }
+
     func testDefaultZoomUpdatesItsNativeControlsWithoutChangingOtherPlatforms() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive })
@@ -169,14 +193,14 @@ final class PlaybackSettingsHostedTests: XCTestCase {
         let initial = try visibleText(in: window, attachment: "Video-upscaling-default-TV")
         XCTAssertTrue(initial.contains("Video upscaling"), initial)
         XCTAssertTrue(initial.contains("Automatic"), initial)
-        XCTAssertTrue(initial.contains("Uses Animation"), initial)
+        XCTAssertTrue(initial.contains("720p or below"), initial)
         XCTAssertEqual(profileFocusFrames(in: window).count, 1)
         XCTAssertNotNil(UIFocusSystem.focusSystem(for: window)?.focusedItem)
         playback.settings.videoUpscaling = .off
         try await Task.sleep(for: .milliseconds(250))
         let disabled = try visibleText(in: window, attachment: "Video-upscaling-off-TV")
         XCTAssertTrue(disabled.localizedCaseInsensitiveContains("Off"), disabled)
-        XCTAssertFalse(disabled.contains("Uses Animation"), disabled)
+        XCTAssertFalse(disabled.contains("720p or below"), disabled)
         XCTAssertNotNil(UIFocusSystem.focusSystem(for: window)?.focusedItem)
         XCTAssertEqual(store.load().videoUpscaling, .off)
     }
@@ -303,6 +327,74 @@ final class PlaybackSettingsHostedTests: XCTestCase {
         XCTAssertFalse(builtIn.contains("server-converted"), builtIn)
         XCTAssertFalse(builtIn.contains("limitations"), builtIn)
         XCTAssertFalse(builtIn.contains("WebDAV"), builtIn)
+    }
+
+    func testCinemaPreviewsFocusOnlyApplicableControlsForTheSelectedSource() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        let suite = "CinemaPreviewsTV-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKeyAndVisible()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let plex = Account(
+            server: MediaServer(
+                id: "plex", name: "Server", baseURL: URL(string: "https://example.invalid")!, provider: .plex
+            ),
+            userID: "viewer", userName: "Viewer", deviceID: "test"
+        )
+        let playback = PlaybackSettingsModel(store: PlaybackSettingsStore(defaults: defaults))
+        let libraries = ["Movies", "Classics"].map {
+            AggregatedLibrary(
+                accountID: plex.id, accountName: "Viewer", serverName: "Server", providerKind: .plex,
+                library: MediaLibrary(id: $0, title: $0, kind: .movie)
+            )
+        }
+        let support = try XCTUnwrap(CinemaPreviewSettingsSupport(
+            isKids: false, accounts: [plex], libraries: .loaded(libraries), disabledLibraryKeys: []
+        ))
+        let background = HeroBackgroundSettingsModel(store: InMemoryHeroBackgroundSettingsStore(
+            HeroBackgroundSettings(detailMode: .off, trailerSources: .off)
+        ))
+        let navigation = SettingsPageNavigation<SettingsRoute>()
+        let music = ThemeMusicSettingsModel(store: ThemeMusicSettingsStore(defaults: defaults))
+        window.rootViewController = UIHostingController(rootView:
+            SettingsPageStack(navigation: navigation, pageWidth: SettingsFormMetrics.pageWidth, onRootBack: nil) {
+                TrailersAndMusicSettingsView(background: background, themeMusic: music)
+            } destination: { _ in
+                CinemaPreviewSettingsPage(model: playback)
+            }
+            .environment(playback)
+            .environment(\.cinemaPreviewSupport, support)
+            .environment(\.themePalette, .dark)
+        )
+        window.makeKeyAndVisible()
+        func checkFocusTargets(_ expected: Int) async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            repeat {
+                window.layoutIfNeeded()
+                if nativeFocusItems(in: window).count == expected { return }
+                try await Task.sleep(for: .milliseconds(20))
+            } while ContinuousClock.now < deadline
+            XCTAssertEqual(nativeFocusItems(in: window).count, expected)
+        }
+        try await checkFocusTargets(4) // Back, playback disclosure, trailer sources and detail background.
+        let focused = try XCTUnwrap(UIFocusSystem.focusSystem(for: window)?.focusedItem)
+        let frame = try XCTUnwrap(nativeFocusFrame(focused, in: window))
+        XCTAssertEqual(frame.midY, try XCTUnwrap(profileFocusFrames(in: window).dropFirst().first).midY, accuracy: 1)
+        playback.settings.cinemaPreviews = .init(isEnabled: true)
+        try await checkFocusTargets(4)
+        navigation.push(.trailersAndMusic)
+        try await checkFocusTargets(7) // One library disclosure, not a target per library.
+        playback.settings.cinemaPreviews = .init(isEnabled: true, source: .server, trailerCount: 0)
+        try await checkFocusTargets(3) // Enable, source and Plex trailer count.
+        playback.settings.cinemaPreviews.source = .plozz
+        try await checkFocusTargets(7)
     }
 
     func testPlayerTabsShareOneSettingsGroupWithoutAnInfoToggle() async throws {
@@ -434,7 +526,7 @@ final class PlaybackSettingsHostedTests: XCTestCase {
         XCTAssertTrue(page.videoGroup.hasGroupedContent)
         XCTAssertEqual(page.pictureRows.map(\.id), ["video-upscaling"]
             + (AppReleaseChannel.current.isBeta ? ["dolby-vision-fel"] : []))
-        XCTAssertEqual(page.bufferRows.map(\.id), ["read-ahead", "live-buffer"])
+        XCTAssertEqual(page.bufferRows.map(\.id), ["read-ahead", "live-buffer", "local-live-rewind"])
         let outputRow = try XCTUnwrap(page.audioRows.first { $0.id == "lossless-surround" })
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
@@ -786,9 +878,9 @@ final class PlaybackSettingsHostedTests: XCTestCase {
             for label in [
                 "Version selection", "Choose on first play",
                 "Remember series version choices",
-                "Remember audio language per series",
+                "Remember audio per series",
                 "Autoplay next episode", "Autoplay next playlist item",
-                "Show Up Next card", "Time before the end",
+                "Show Up Next card", "Show at least", "Show and hide controls by tapping the remote",
                 "Skip intros, credits & more",
                 "Video buffer", "Live TV buffer", "Automatic", "temporary storage",
                 "adds live delay"
@@ -828,7 +920,7 @@ final class PlaybackSettingsHostedTests: XCTestCase {
             let text = try await allPageText(in: window, attachment: "Playback-Up-Next-card-\(showCard)-autoplay-off")
             XCTAssertTrue(text.contains("Autoplay next episode"), text)
             XCTAssertTrue(text.contains("Show Up Next card"), text)
-            XCTAssertEqual(text.contains("Time before the end"), showCard, text)
+            XCTAssertEqual(text.contains("Show at least"), showCard, text)
             XCTAssertFalse(playback.settings.autoPlayNextEpisode, "Showing the card must not enable autoplay.")
         }
     }

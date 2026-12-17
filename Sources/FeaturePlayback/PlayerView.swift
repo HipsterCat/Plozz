@@ -7,6 +7,26 @@ import AVKit
 import CoreModels
 import PlozzCoreUI
 
+struct SpatialBoostAlert: ViewModifier {
+    let prompt: SpatialBoostPrompt?
+    let resolve: (SpatialBoostPrompt, Bool) -> Void
+    @State private var isPresented = false
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: prompt, initial: true) { _, prompt in isPresented = prompt != nil }
+            .alert("Volume Boost and spatial audio", isPresented: $isPresented, presenting: prompt) { request in
+                Button("Use Volume Boost") { resolve(request, true) }
+                    #if os(iOS)
+                    .keyboardShortcut(.defaultAction)
+                    #endif
+                Button("Use spatial audio") { resolve(request, false) }
+            } message: { _ in
+                Text("To boost spatial audio tracks, Plozz converts them to surround sound. Do you want to keep spatial audio for these tracks instead?")
+            }
+    }
+}
+
 /// A stable loading owner, including the mobile shell's pre-model resolution.
 public struct PlayerLoadingOverlay: View {
     private let viewModel: PlayerViewModel?
@@ -67,7 +87,8 @@ public struct PlayerView: View {
     @State private var suspendedGlassWasHDR = false
     /// Smooths the HDR/Dolby-Vision HDMI display-mode switch by fading to black
     /// around it (with a timeout so it can never strand on black).
-    @State private var hdrTransition = HDRTransitionModel()
+    @State private var localTransition = HDRTransitionModel()
+    private var hdrTransition: HDRTransitionModel { viewModel.onDemandVeil ?? localTransition }
     @Environment(\.locale) private var locale
     @Environment(\.plozzArtworkPolicy) private var artworkPolicy
     @Environment(\.dismiss) private var dismiss
@@ -102,6 +123,7 @@ public struct PlayerView: View {
 
     public var body: some View {
         configuredPlayerStack
+        .modifier(SpatialBoostAlert(prompt: viewModel.controls.audioEffects.spatialBoostPrompt, resolve: viewModel.resolveSpatialBoost))
         #if canImport(UIKit)
         .transientStatusOverlay(presenter: discStatus, palette: themePalette)
         .onChange(of: discNotice, initial: true) { _, notice in
@@ -127,6 +149,7 @@ public struct PlayerView: View {
             if shouldDismiss { dismissSmoothly() }
         }
         .onChange(of: viewModel.effectiveDynamicRange) { oldRange, newRange in
+            guard viewModel.onDemandVeil == nil else { return }
             hdrTransition.reconcile(
                 from: oldRange,
                 to: newRange,
@@ -134,6 +157,7 @@ public struct PlayerView: View {
             )
         }
         .onChange(of: viewModel.dynamicRangeTransitionToken) { _, _ in
+            guard viewModel.onDemandVeil == nil else { return }
             if viewModel.effectiveDynamicRange.isAwaitingEngineProbe {
                 hdrTransition.restartProbeTransition(hint: viewModel.effectiveDynamicRange.bestAvailable)
             } else {
@@ -156,6 +180,7 @@ public struct PlayerView: View {
         }
         #endif
         .onDisappear {
+            hdrTransition.cancelTransition()
             discStatus.dismiss()
             diagnosticsSampler.stop()
             releaseGlassSuspension()
@@ -185,6 +210,9 @@ public struct PlayerView: View {
     private var configuredPlayerStack: some View {
         playerStack
         .onAppear {
+            DisplayTransitionDiagnostics.emit("player appear \(DisplayTransitionDiagnostics.displayState)")
+            guard viewModel.onDemandVeil == nil else { return }
+            viewModel.displayMatchesContent = DisplayContentMatching.isEnabled
             hdrTransition.isDynamicRangeFadeEnabled = viewModel.fadesOnDynamicRangeChange
             hdrTransition.isFrameRateFadeEnabled = viewModel.fadesOnFrameRateChange
             hdrTransition.synchronize(
@@ -302,7 +330,10 @@ public struct PlayerView: View {
             .opacity(hdrTransition.veilOpacity)
             .ignoresSafeArea()
             .allowsHitTesting(hdrTransition.veilOpacity > 0.01)
-            .animation(.easeInOut(duration: 0.35), value: hdrTransition.veilOpacity)
+            .animation(
+                .easeInOut(duration: hdrTransition.fadeDuration),
+                value: hdrTransition.veilOpacity
+            )
     }
 
     /// The diagnostics overlay content, extracted from `body`. Pure extraction —
@@ -372,6 +403,8 @@ public struct PlayerView: View {
         case .ready:
             readyPlayerContainer
 
+        case .failed where viewModel.isCinemaPreview:
+            Color.black.ignoresSafeArea()
         case .failed:
             VStack(spacing: 24) {
                 StreamingPlaybackFailureView(
@@ -380,6 +413,7 @@ public struct PlayerView: View {
                         ?? StreamingPlaybackFailure(kind: .unknown).userMessage,
                     report: viewModel.playbackFailureReport,
                     showsForcedTranscodingHint: viewModel.showsForcedTranscodingFailureHint,
+                    onRetryOriginal: viewModel.canRetryOriginalQuality ? { viewModel.retryOriginalQuality() } : nil,
                     onRetry: { viewModel.retryPlayback() },
                     onDismiss: { dismissPlayer() }
                 )
@@ -413,7 +447,7 @@ public struct PlayerView: View {
                 setDolbyVisionFELConversion: { viewModel.setDolbyVisionFELConversion($0) },
                 setVideoUpscaling: { viewModel.setVideoUpscaling($0) },
                 setAudioDelay: { viewModel.setAudioDelay($0) },
-                setVolumeBoost: { viewModel.setVolumeBoost($0) },
+                setVolumeBoost: { viewModel.setVolumeBoost($0, replacingSpatialAudio: $1) },
                 setAudioDelayLive: { viewModel.setAudioDelayLive($0) },
                 setSubtitleDelay: { viewModel.setSubtitleDelay($0) },
                 setDialogEnhance: { viewModel.setDialogEnhanceEnabled($0) },
@@ -427,7 +461,7 @@ public struct PlayerView: View {
                 skipSegment: { viewModel.skipActiveSegment() },
                 autoSkipSegment: { viewModel.autoSkipActiveSegment() },
                 dismissSkip: { viewModel.dismissActiveSkipSegment() },
-                playUpNext: { viewModel.playNextEpisode() },
+                playUpNext: { viewModel.selectUpNextCard() },
                 dismissUpNext: { viewModel.dismissUpNextCard() },
                 dismiss: { dismissSmoothly() }
             ),
@@ -482,6 +516,7 @@ public struct PlayerView: View {
     }
 
     private func dismissPlayer() {
+        viewModel.cinemaSession?.cancel()
         if let onDismiss { onDismiss() } else { dismiss() }
     }
 
@@ -492,8 +527,7 @@ public struct PlayerView: View {
     ///
     /// `viewModel.exitVeilKind` decides what (if anything) is being hidden: an
     /// HDR/Dolby-Vision → SDR switch, the Match Frame Rate drop back to the UI's
-    /// refresh rate, or nothing at all (both fades turned off in Settings → dismiss
-    /// immediately). When there is something to hide we:
+    /// refresh rate, or no handshake (a fast fade on tvOS). When there is a switch:
     ///   1. raise the **player** veil and let it reach solid black (pre-empt) — this
     ///      hides the switch while the player's `fullScreenCover` is still up;
     ///   2. engage the **window** veil (`DisplayVeilModel`) at the app root, which
@@ -507,23 +541,26 @@ public struct PlayerView: View {
     /// If no window veil is available (previews/tests), fall back to the player-only
     /// behavior: wait for the in-player settle/timeout before dismissing.
     private func dismissSmoothly() {
-        guard let exitKind = viewModel.exitVeilKind else {
-            dismissPlayer()
-            return
-        }
-        guard !hdrTransition.isExiting else { return }
-        hdrTransition.beginExit(kind: exitKind)
+        viewModel.displayMatchesContent = DisplayContentMatching.isEnabled
+        DisplayTransitionDiagnostics.emit(
+            "player exit veil=\(viewModel.exitVeilKind.map { "\($0)" } ?? "none") \(DisplayTransitionDiagnostics.displayState)"
+        )
+        #if os(tvOS)
+        let exitKind = viewModel.exitVeilKind
+        guard hdrTransition.exitDestination != .dismissal else { return }
+        hdrTransition.beginOnDemandExit(kind: exitKind)
         let windowVeil = displayVeil
-        windowVeil?.engage(kind: exitKind)
         Task { @MainActor in
             // 1. Let the player veil reach solid black before tearing the video
             //    surface down, so the switch never shows through a half-faded frame.
             await hdrTransition.awaitVeilOpaque()
+            guard hdrTransition.isExiting else { return }
+            if let exitKind { windowVeil?.engage(kind: exitKind) }
             // 2. Stop playback: resets `preferredDisplayCriteria` and ends the
             //    signal, so the TV starts switching back behind black. Run
             //    concurrently so the final server progress report never prolongs it.
             Task { await viewModel.stop() }
-            if windowVeil != nil {
+            if windowVeil != nil || exitKind == nil {
                 // 3. The window veil now owns coverage through the physical switch —
                 //    dismiss straight onto it (black under black, no gap).
                 dismissPlayer()
@@ -534,6 +571,9 @@ public struct PlayerView: View {
                 dismissPlayer()
             }
         }
+        #else
+        dismissPlayer()
+        #endif
     }
 
     /// Starts the diagnostics sampler against the active engine. `viewModel.player`
@@ -606,6 +646,7 @@ public struct PlayerView: View {
 /// finishes, so the HDR veil can fade back in exactly when the panel has settled.
 /// A no-op on platforms without `AVDisplayManager` (e.g. macOS test builds).
 struct DisplaySettleObserver: ViewModifier {
+    var onSwitchStart: (() -> Void)? = nil
     let onSettle: () -> Void
 
     func body(content: Content) -> some View {
@@ -614,6 +655,9 @@ struct DisplaySettleObserver: ViewModifier {
             NotificationCenter.default.publisher(for: .AVDisplayManagerModeSwitchEnd)
         ) { _ in
             onSettle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .AVDisplayManagerModeSwitchStart)) { _ in
+            onSwitchStart?()
         }
         #else
         content

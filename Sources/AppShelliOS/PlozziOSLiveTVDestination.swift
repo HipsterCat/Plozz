@@ -16,6 +16,7 @@ struct PlozziOSLiveTVDestination: View {
     private let playbackOrientation: PlaybackOrientation
 
     @Environment(ProfilesModel.self) private var profiles
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.mediaItemNavigator) private var navigateToItem
     @Environment(\.plozziOSUsesVerticalToolbar) private var usesVerticalToolbar
     @State private var isExpanded = false
@@ -80,6 +81,7 @@ struct PlozziOSLiveTVDestination: View {
         LiveTVPrototypeView(
             isActive: isActive,
             preloadsCatalog: false,
+            catalogStorageAvailable: scenePhase == .active && ApplicationStorageLifecycle.shared.acceptsCatalogLoads,
             preferencesStore: preferencesStore,
             viewSettingsStore: viewSettingsStore,
             sourceStore: sourceStore,
@@ -131,7 +133,8 @@ struct PlozziOSLiveTVDestination: View {
                             liveBufferPreference: { LivePlaybackBufferStore().load() },
                             videoUpscalingPreference: { [preferencesNamespace] in
                                 PlaybackSettingsStore(namespace: preferencesNamespace).load().videoUpscaling
-                            }
+                            },
+                            playbackPreferences: PlaybackPreferencesStore(namespace: preferencesNamespace)
                         ),
                         onCompleted: { [profiles, profileID, preferencesNamespace,
                                         completeLibraryChannelPlayback, weak runtime] item, token in

@@ -12,6 +12,11 @@
 | Provider-native playback identity and resume | `MediaItem.retargetedForPlayback` owns account/item/file routing and cross-source resume reconciliation. Picker IDs are not provider media IDs. |
 | Live account/locality routing | `AppRuntime.PlaybackSourceSelection` remains outside feature core. A detail resolution neither authorizes playback nor replaces the normal inventory/admission gates. |
 
+If an automatically selected movie ID returns Not Found, detail can retry the
+tapped, validated movie on the same account once. The missing ID stays out of
+that page's source picker and playback choices. Explicit editions, unverified
+discovery IDs, and authorization failures never trigger this fallback.
+
 `Resolution` is a synchronous value, not retained observable state. Recompute it
 from current inputs at activation. Its `playItem` is computed only when needed;
 rendering picker options does not construct a playback item or reconcile resume.
@@ -19,6 +24,12 @@ Source/version overrides remain visit-local view state. Selecting another source
 still clears the version override, invalidates preparation, and invokes the
 model's existing fenced source switch. Preference persistence stays in the
 profile-scoped version store.
+
+Version lists on iPhone, iPad and Apple TV keep the provider's file order,
+including after a fresh inventory loads. Same-account editions keep their files
+together, with the opened item's list first. File size and automatic or remembered
+selections do not move a row. Locally grouped share files and synthesized
+single-file editions have no server version list and retain their stable fallback order.
 
 Platform inputs deliberately differ: TV item detail uses the model's picker
 sources; mobile uses `playbackSources` and enriches episode metadata on the same
@@ -44,11 +55,15 @@ stable account/item ordering after the normal availability/locality/quality
 rules. An episode card supplies its parent series identity, never an override
 that forces its stale episode onto the hero or Play action. The hydrated series
 owns the title, synopsis, genres and ratings; current provider resume owns the
-playable episode.
+playable episode. The tvOS carousel's More Info action is an explicit exception:
+it opens the series with the advertised episode selected for Play.
 
 Runtime detail preselection preserves an episode or season together with its
 provider-local parent IDs; only the resolved parent enters ordinary series
 source ranking. Direct playback still selects the best playable child copy.
+Switching sources resolves the season's parent on the newly selected server,
+even when both servers use the same numeric season ID. On Apple TV the episode
+browser can take focus as soon as it starts revealing, never while still masked.
 Opening hydration preserves populated source versions ahead of membership-only
 index refs and applies fresh native stream facts without inventing playable
 versions for series containers. Cold discovery-to-library recovery uses the same
@@ -155,6 +170,12 @@ strong catalog identity; native titles, artwork and watch state remain intact.
 Missing, stale or unavailable index entries fall back to the existing verified
 search. Index membership alone is not enough to display a synthetic library card.
 
+Ownership considers only active accounts and enabled libraries, in both display
+modes. The index retains each copy's library from its scan; fallback searches
+pass the account's own exclusions to its provider. Unknown library provenance
+cannot establish ownership on an account with disabled libraries. A discovery
+recommendation without an eligible copy remains external, rather than disappearing.
+
 Plex, Jellyfin and Emby fetch known copies in exact-ID batches scoped to the
 authenticated account, including when several accounts use the same provider.
 Silo, shares and other providers without the optional `LibraryItemBatchProviding`
@@ -165,12 +186,10 @@ Raw item IDs never identify an account or combine different servers' responses.
 At most six batch/individual lookup or search jobs run concurrently, with a 24-candidate budget and
 twelve distinct displayed results. Known indexed copies reserve display slots,
 so a full indexed row does not initiate searches for unused later recommendations.
-Unknown candidates retain bounded lookahead so a slow early search cannot hold
-back a full set of later matches.
-Provider order and continuation priority remain intact. Fast rows publish as a
-batch immediately on completion; slower fallbacks retain 400-ms coalesced progress.
-A cancellable publication timer exposes ready cards even when another server is
-still pending and no further result arrives to trigger publication.
+Fast rows appear together as soon as matching finishes. When a lookup stalls,
+both shells publish verified matches in recommendation order at 400-ms intervals,
+even if no other server responds. A full row can appear sooner. A late
+higher-ranked match can move ahead of earlier results. Posters load independently.
 The detail model owns cancellation, including native lookups, and resumes an
 interrupted row when returning. Cancelled recommendation responses do not enter
 the public cache. Discovery's external-inclusive mode remains network-free after
@@ -266,6 +285,14 @@ queue activity take precedence, including queue items with no measurable progres
 Release days use the viewer's local calendar day, and missing dates are not guessed.
 The UIKit and SwiftUI hero renderers share the localized status and calendar symbol.
 
+On iPhone and iPad the season request icon beside Downloads appears only after
+Seerr coverage and any required local episode checks resolve. These checks stay
+off the browsing path and never block the page. On iOS 26 and later, the native
+toolbar expands its shared glass around the late request icon. If coverage
+arrives during a navigation push, only the toolbar insertion waits for native
+entry to finish. Returning to the same page does not replay the entrance.
+Reduce Motion skips it.
+
 ## Inventory failures
 
 Playback inventory failures on automatically selected TV sources use the existing
@@ -351,7 +378,9 @@ records on both platforms; error dialogs, playback routing and timeouts are unch
   Explicit episode entries retain that episode as the hero's watched-action
   target. The opening card selects identity, not ongoing watch state: TV and
   mobile resolve the loaded episode with live resume data, never reapplying the
-  original card's watched flag after a toggle.
+  original card's watched flag after a toggle. A returned season keeps the
+  local playback checkpoint if the server still reports the old episode state.
+  Completing an automatically selected episode releases Play to the next one.
   Playback resume reconciliation excludes sources of another media kind. A
   series page's source inventory must not clear its hero episode's saved position
   or contribute the show's watched state; eligible episode sources still use
@@ -382,6 +411,12 @@ records on both platforms; error dialogs, playback routing and timeouts are unch
   Home, library, Search, Related, Continue Watching, season/context-menu and
   deep-link entry retain their episode/season selection without changing that
   subject, including the first paint while parent metadata is loading.
+  Media-share episode cards keep their local NFO plots. Opening a season
+  fills missing plots by exact series ID and episode number, in season batches
+  rather than one request per card. TMDb can supply localized text; TVmaze
+  supplies English episode summaries. Changing language keeps the episode list
+  and its local plots in place; only online descriptions are fetched again.
+  This never delays browsing or Play.
   Episode descriptions stay in the browser; explicit Episode Info pages retain
   their own synopsis and ratings. On Apple TV, Episode Info uses the same
   prepared thumbnail as the rail, including series art in spoiler-placeholder
@@ -408,7 +443,7 @@ records on both platforms; error dialogs, playback routing and timeouts are unch
   the leading edge when focus moves to Seasons, the hero, or lower details.
   Ratings and Details count as leaving the browser, so returning restores its
   full vertical stage without replacing the browsed card with a loading slot.
-  Direct returns from Related to an episode restore that stage during UIKit's
+  Direct returns from a lower row to an episode restore that stage during UIKit's
   focus handoff. A SwiftUI focus-entry scroll alone can be
   overwritten by the native card's reveal, leaving actual focus offscreen.
   The page return starts its own 0.6-second ease-in/ease-out animation immediately,
@@ -419,11 +454,14 @@ records on both platforms; error dialogs, playback routing and timeouts are unch
   with Reduce Motion. Leaving the browser releases its scroll guard during the
   native focus handoff, before UIKit reveals the next row; stale SwiftUI reveal
   state cannot relock the page during rapid Up/Down reversals.
-  A populated Related rail owns a full-width native focus section, so Down from
-  a horizontally distant episode reaches even a single Related card before
-  Cast. Empty and loading Related rows add no focus stop.
+  Cast & Crew precedes Related, as on iOS. Each populated rail owns a full-width
+  native focus section, so Down from a horizontally distant episode reaches
+  even a single cast member. First entry lands on the first listed person;
+  after browsing Cast, re-entry returns to the last focused person. Without
+  credits, focus can go straight to Related.
+  Empty and loading Related rows add no focus stop.
   Leaving for lower details also re-arms the episode entry gate. Returning
-  through a different Related column, even while rapidly passing through to
+  through a different Cast column, even while rapidly passing through to
   the hero, preserves the last browsed episode instead of remembering a
   geometrically closer card encountered in transit.
   The compact logo above Seasons fits wholly inside its 200pt slot, including

@@ -1,4 +1,5 @@
 #if os(iOS)
+import CarPlay
 import CoreModels
 import CoreNetworking
 import PlozzCoreUI
@@ -12,6 +13,91 @@ import XCTest
 
 @MainActor
 final class HomeMultiServerLoadingTests: XCTestCase {
+    @available(iOS 26.4, *)
+    func testCarPlayLibraryIsBrowsableEvenWhenSystemDoesNotAdvertiseVideo() {
+        final class Display: CPSessionConfiguration {
+            var video = false
+            override var supportsVideoPlayback: Bool { video }
+            override var limitedUserInterfaces: CPLimitableUserInterface { [.keyboard, .lists] }
+        }
+        let scene = PlozziOSCarPlaySceneDelegate()
+        let display = Display(delegate: scene)
+        XCTAssertFalse(PlozziOSCarPlaySceneDelegate.canBrowseVideo(in: nil))
+        XCTAssertTrue(PlozziOSCarPlaySceneDelegate.canBrowseVideo(in: display))
+        display.video = true
+        XCTAssertTrue(PlozziOSCarPlaySceneDelegate.canBrowseVideo(in: display))
+    }
+
+    func testCarPlayRowsExpireOnReconnectOrProfileSwitchAndCannotOpenBehindPIN() throws {
+        let suite = "CarPlayScope.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let sync = UserDefaults.standard.object(forKey: SyncSetupFeatureFlag.storageKey)
+        UserDefaults.standard.set(false, forKey: SyncSetupFeatureFlag.storageKey)
+        defer {
+            UserDefaults.standard.set(sync, forKey: SyncSetupFeatureFlag.storageKey)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let store = AccountStore(secureStore: InMemorySecureStore())
+        let account = Account(server: .init(id: "fixture", name: "Library",
+                                            baseURL: URL(string: "https://library.invalid")!, provider: .jellyfin),
+                              userID: "viewer", userName: "Viewer", deviceID: "fixture")
+        try store.add(account, token: "fixture")
+        let profileStore = ProfileStore(defaults: defaults)
+        let profiles = ProfilesModel(store: profileStore)
+        let viewer = profiles.add(name: "Viewer", activeAccountIDs: [account.id], isAwaitingSetup: false)
+        var locked = profiles.add(name: "Locked", activeAccountIDs: [account.id], isAwaitingSetup: false)
+        locked.lock = try XCTUnwrap(ProfileLock.make(pin: "1357", iterations: 64))
+        profiles.update(locked)
+        profiles.markFirstRunProfileSetupComplete()
+        profiles.select(viewer.id)
+        let app = PlozziOSAppModel(appAdmissionStore: AppAdmissionStore(defaults: defaults), accountStore: store,
+                                   profileStore: profileStore)
+        defer { app.downloads.beginProfileTransition() }
+        app.selectProfile(viewer.id)
+        let session = UUID()
+        let before = try XCTUnwrap(PlozziOSCarPlaySceneDelegate.authorization(for: app, connection: session))
+        XCTAssertNotEqual(before, PlozziOSCarPlaySceneDelegate.authorization(for: app, connection: UUID()))
+        app.selectProfile(locked.id)
+        XCTAssertNil(PlozziOSCarPlaySceneDelegate.authorization(for: app, connection: session))
+    }
+
+    func testHomeOpensPINOnlyForTheCurrentSiloLogin() async throws {
+        let suite = "HomeSiloUnlock.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let sync = UserDefaults.standard.object(forKey: SyncSetupFeatureFlag.storageKey)
+        UserDefaults.standard.set(false, forKey: SyncSetupFeatureFlag.storageKey)
+        defer {
+            UserDefaults.standard.set(sync, forKey: SyncSetupFeatureFlag.storageKey)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let store = AccountStore(secureStore: InMemorySecureStore())
+        let account = Account(server: .init(id: "silo", name: "Home server", baseURL: URL(string: "https://silo.invalid")!,
+                                            provider: .silo), userID: "user:viewer", userName: "Viewer", deviceID: "fixture")
+        try store.add(account, token: "fixture")
+        let profileStore = ProfileStore(defaults: defaults)
+        let profiles = ProfilesModel(store: profileStore)
+        let viewer = profiles.add(name: "Viewer", activeAccountIDs: [account.id], isAwaitingSetup: false)
+        profiles.markFirstRunProfileSetupComplete()
+        profiles.select(viewer.id)
+        let app = PlozziOSAppModel(appAdmissionStore: AppAdmissionStore(defaults: defaults), accountStore: store, profileStore: profileStore)
+        defer { app.downloads.beginProfileTransition() }
+        app.selectProfile(viewer.id)
+        app.accountsProviders.tokenResolver = { _ in nil }
+        app.accountsProviders.reloadAccounts()
+        _ = await app.refreshNavigationLibraries()
+        app.settings.discoveredLibraries.failures = [account.id: .profilePINRequired(accountID: account.id, revision: account.credentialRevision)]
+        let notice = try XCTUnwrap(app.homeSignInNotice)
+        let router = ManagedProviderSetupRouter()
+        app.openHomeSignIn(notice, using: router)
+        XCTAssertEqual(router.reauthenticationAccount, account)
+        XCTAssertTrue(router.profilePINOnly)
+        router.reauthenticationAccount = nil
+        app.settings.discoveredLibraries.failures = [account.id: .profilePINRequired(accountID: account.id, revision: CredentialRevision())]
+        app.openHomeSignIn(notice, using: router)
+        XCTAssertNil(router.reauthenticationAccount)
+        XCTAssertNil(app.homeSignInNotice)
+    }
+
     func testHomeSignInTracksCurrentProfileAndCompletedLibraryDiscovery() async throws {
         let suite = "HomeSignIn.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -33,9 +119,8 @@ final class HomeMultiServerLoadingTests: XCTestCase {
         let app = PlozziOSAppModel(appAdmissionStore: AppAdmissionStore(defaults: defaults), accountStore: store, profileStore: profileStore)
         defer { app.downloads.beginProfileTransition() }
         app.selectProfile(profile.id)
-        app.accountsProviders.tokenResolver = { id in
-            store.token(for: id).flatMap { $0 == "fixture" ? nil : $0 }
-        }
+        var credentialAvailable = false
+        app.accountsProviders.tokenResolver = { id in credentialAvailable ? store.token(for: id) : nil }
         app.accountsProviders.reloadAccounts()
         let refreshed = await app.refreshNavigationLibraries()
         XCTAssertTrue(refreshed)
@@ -58,12 +143,21 @@ final class HomeMultiServerLoadingTests: XCTestCase {
         app.accountsProviders.registry.register(.plex) { context in
             MultiServerHomeProvider(session: context.session, requests: MultiServerHomeRequests(), artwork: nil, slowLoading: false)
         }
+        let shell = PlozziOSTabShell(
+            appModel: app, homeViewModelBox: LazyViewState<HomeViewModel>(),
+            onAddServer: {}, showingSettings: .constant(false), showingProfileSwitcher: .constant(false),
+            deferredPairingURL: .constant(nil), systemColorScheme: .dark
+        )
+        let emptyHome = shell.sharedHomeViewModel
+        credentialAvailable = true
         let recovery = app.accountsProviders.makeAccountReauthentication(account: account, isAuthorized: { true }, onComplete: {})
-        try recovery.complete(account.session(token: "recovered-fixture"))
+        try recovery.complete(account.session(token: "fixture"))
+        XCTAssertEqual(app.accountsProviders.primaryActiveAccount?.credentialRevision, account.credentialRevision)
+        XCTAssertFalse(shell.sharedHomeViewModel === emptyHome, "Home must retry even when Plex returns the same credential.")
         app.openHomeSignIn(notice, using: router)
-        XCTAssertNil(router.reauthenticationAccount, "The old action must expire as soon as the credential changes.")
+        XCTAssertNil(router.reauthenticationAccount, "The old action must expire after a successful sign-in.")
         _ = await app.refreshNavigationLibraries()
-        XCTAssertFalse(app.settings.discoveredLibraries.state.value?.isEmpty ?? true)
+        XCTAssertEqual(app.settings.discoveredLibraries.state.value?.map(\.library.id), ["movies"])
         XCTAssertNil(app.homeSignInNotice)
         app.accountsProviders.tokenResolver = { _ in nil }
         _ = await app.refreshNavigationLibraries()

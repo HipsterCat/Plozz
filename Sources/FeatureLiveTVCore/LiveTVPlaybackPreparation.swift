@@ -19,15 +19,20 @@ public struct LiveTVPreparedStream: Identifiable, Equatable, Sendable {
     public let input: LiveChannelInput
     public let authorizationID: String?
     public let serverReference: LiveTVServerChannelReference?
+    public var archiveProgram: LiveTVPrototypeProgram? = nil
 
     public var resolvedURL: URL? {
-        guard case .stream(let url, _) = input else { return nil }
-        return url
+        switch input {
+        case .stream(let url, _), .archive(let url, _, _): url
+        case .libraryChannel: nil
+        }
     }
 
     public var httpHeaders: [String: String] {
-        guard case .stream(_, let headers) = input else { return [:] }
-        return headers
+        switch input {
+        case .stream(_, let headers), .archive(_, let headers, _): headers
+        case .libraryChannel: [:]
+        }
     }
 
     /// The account whose tuner lease this stream owns; nil for IPTV and library channels.
@@ -61,6 +66,7 @@ public enum LiveTVPlaybackPreparationError: Error, Equatable, Sendable {
     case networkUnavailable
     case rateLimited
     case channelUnavailable
+    case archiveUnavailable
     case invalidResponse
     case preparationFailed
     case playbackFailed
@@ -98,6 +104,8 @@ public enum LiveTVPlaybackPreparationError: Error, Equatable, Sendable {
             "The server is asking us to slow down. Try again in a moment."
         case .channelUnavailable:
             "This channel is no longer available."
+        case .archiveUnavailable:
+            "This program is no longer available to replay."
         case .invalidResponse:
             "The server returned an invalid stream response."
         case .preparationFailed:
@@ -154,6 +162,10 @@ public enum LiveTVPlaybackPreparationError: Error, Equatable, Sendable {
 @Observable
 public final class LiveTVPlaybackPreparation {
     public private(set) var current: LiveTVPreparedStream?
+    /// Previous stream retained briefly only while an IPTV replacement drains its old proxy
+    /// (when `current` is nil so the replacement cannot reach the player before cleanup, yet
+    /// keeping the player view mounted avoids destroying and recreating the engine & audio session).
+    public private(set) var retainedForReplacement: LiveTVPreparedStream?
     public private(set) var preparingChannelID: String?
     public private(set) var failure: LiveTVPlaybackPreparationError?
     public private(set) var playbackFailure: LiveChannelFailureReport?
@@ -161,6 +173,9 @@ public final class LiveTVPlaybackPreparation {
 
     @ObservationIgnored private var serverProviderResolver: LiveTVServerProviderResolver
     @ObservationIgnored private var authenticatedHTTPResolver: (any AuthenticatedHTTPResourceResolving)?
+    @ObservationIgnored private let playlistReplayResolver: (@MainActor @Sendable (
+        LiveTVPrototypeChannel, LiveTVPrototypeProgram, Date
+    ) throws -> LiveChannelInput)?
     @ObservationIgnored private let libraryChannelResolver: @MainActor @Sendable (
         LiveTVPrototypeChannel
     ) throws -> LiveTVLibraryChannelReference?
@@ -169,6 +184,7 @@ public final class LiveTVPlaybackPreparation {
     @ObservationIgnored private var preparingBinding: Binding?
     @ObservationIgnored private var currentLease: PreparedLiveTVLeaseOwner?
     @ObservationIgnored private var pendingLeases: [UUID: PreparedLiveTVLeaseOwner] = [:]
+    @ObservationIgnored private var leaseCloseTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var cleanups: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var iptvCleanupIDs = Set<UUID>()
     @ObservationIgnored private var operations: [UUID: LiveTVPreparationCompletion] = [:]
@@ -176,12 +192,16 @@ public final class LiveTVPlaybackPreparation {
     public init(
         serverProviderResolver: @escaping LiveTVServerProviderResolver = { _ in nil },
         authenticatedHTTPResolver: (any AuthenticatedHTTPResourceResolving)? = nil,
+        playlistReplayResolver: (@MainActor @Sendable (
+            LiveTVPrototypeChannel, LiveTVPrototypeProgram, Date
+        ) throws -> LiveChannelInput)? = nil,
         libraryChannelResolver: @escaping @MainActor @Sendable (
             LiveTVPrototypeChannel
         ) throws -> LiveTVLibraryChannelReference? = { _ in nil }
     ) {
         self.serverProviderResolver = serverProviderResolver
         self.authenticatedHTTPResolver = authenticatedHTTPResolver
+        self.playlistReplayResolver = playlistReplayResolver
         self.libraryChannelResolver = libraryChannelResolver
     }
 
@@ -217,6 +237,7 @@ public final class LiveTVPlaybackPreparation {
     public func prepare(
         _ channel: LiveTVPrototypeChannel,
         serverReference: LiveTVServerChannelReference? = nil,
+        archiveProgram: LiveTVPrototypeProgram? = nil,
         isAuthorized: @escaping @MainActor @Sendable () -> Bool,
         commit: @MainActor () -> Bool = { true },
         accept: @MainActor () -> Bool
@@ -232,7 +253,7 @@ public final class LiveTVPlaybackPreparation {
         }
         return await withTaskCancellationHandler {
             await prepareCandidate(
-                channel, serverReference: serverReference, requestID: requestID,
+                channel, serverReference: serverReference, archiveProgram: archiveProgram, requestID: requestID,
                 isAuthorized: isAuthorized, commit: commit, accept: accept
             )
         } onCancel: { [weak self] in
@@ -245,6 +266,7 @@ public final class LiveTVPlaybackPreparation {
     private func prepareCandidate(
         _ channel: LiveTVPrototypeChannel,
         serverReference: LiveTVServerChannelReference?,
+        archiveProgram: LiveTVPrototypeProgram?,
         requestID: UUID,
         isAuthorized: @escaping @MainActor @Sendable () -> Bool,
         commit: @MainActor () -> Bool,
@@ -264,7 +286,13 @@ public final class LiveTVPlaybackPreparation {
             )
             try requireCurrent(requestID, binding: binding)
             preparingBinding = binding
-            if let existing = current, canReuse(existing, binding: binding) {
+            let tuneTime = Date()
+            let interval = archiveProgram.flatMap { channel.replayInterval(for: $0, at: tuneTime) }
+            if archiveProgram != nil, interval == nil {
+                throw LiveTVPlaybackPreparationError.archiveUnavailable
+            }
+            if archiveProgram == nil, let existing = current, existing.archiveProgram == nil,
+               canReuse(existing, binding: binding) {
                 guard accept() else {
                     finishPreparation(requestID)
                     discardUnauthorizedCurrent()
@@ -291,7 +319,14 @@ public final class LiveTVPlaybackPreparation {
                 input = .libraryChannel(id: library.channelID, authorizationID: library.authorizationID)
             } else if let reference = serverReference, let context = binding.context {
                 let url: URL
-                let opened = try await context.provider.openLiveTVChannel(id: reference.channelID)
+                let opened: any LiveTVStreamLease
+                if let interval {
+                    opened = try await context.provider.openLiveTVReplay(
+                        id: reference.channelID, start: interval.start, end: interval.end
+                    )
+                } else {
+                    opened = try await context.provider.openLiveTVChannel(id: reference.channelID)
+                }
                 let owned = PreparedLiveTVLeaseOwner(opened)
                 candidate = owned
                 try requireCurrent(requestID, binding: binding)
@@ -314,15 +349,23 @@ public final class LiveTVPlaybackPreparation {
                 case .networkFile, .networkDisc, .dlnaResource:
                     throw LiveTVPlaybackPreparationError.unsupportedPlaybackMode
                 }
-                input = .stream(url: url, httpHeaders: [:])
+                input = interval.map { .archive(url: url, httpHeaders: [:], requestedDuration: $0.duration) }
+                    ?? .stream(url: url, httpHeaders: [:])
+            } else if let archiveProgram {
+                guard let playlistReplayResolver else { throw LiveTVPlaybackPreparationError.archiveUnavailable }
+                let replay = try playlistReplayResolver(channel, archiveProgram, tuneTime)
+                guard replay.isArchive else { throw LiveTVPlaybackPreparationError.archiveUnavailable }
+                input = replay
             } else {
                 guard let streamURL = channel.streamURL else {
                     throw LiveTVPlaybackPreparationError.channelUnavailable
                 }
                 input = .stream(url: streamURL, httpHeaders: channel.httpHeaders)
             }
-            if case .stream(let url, let headers) = input {
+            switch input {
+            case .stream(let url, let headers), .archive(let url, let headers, _):
                 try Self.validate(url: url, headers: headers)
+            case .libraryChannel: break
             }
             try requireCurrent(requestID, binding: binding)
             guard accept() else {
@@ -334,11 +377,17 @@ public final class LiveTVPlaybackPreparation {
             }
             try requireCurrent(requestID, binding: binding)
             if channel.source == .iptv {
-                if currentBinding?.context?.kind == .iptv, currentLease != nil { retireCurrent() }
+                if currentBinding?.context?.kind == .iptv, currentLease != nil {
+                    let previousStream = current
+                    retireCurrent()
+                    retainedForReplacement = previousStream
+                }
                 // A replacement URL must not reach the player while a previous
                 // IPTV proxy is still draining its provider connection.
-                let pending = cleanups.filter { iptvCleanupIDs.contains($0.key) }.map(\.value)
-                for cleanup in pending { await cleanup.value }
+                let pendingCloseIDs = Array(iptvCleanupIDs)
+                let pendingCloseTasks = pendingCloseIDs.compactMap { leaseCloseTasks[$0] }
+                for closeTask in pendingCloseTasks { await closeTask.value }
+                for id in pendingCloseIDs { finishedCleanup(id) }
                 try requireCurrent(requestID, binding: binding)
             }
             guard commit() else {
@@ -355,7 +404,7 @@ public final class LiveTVPlaybackPreparation {
             currentBinding = binding
             current = LiveTVPreparedStream(
                 id: requestID, channel: channel, input: input, authorizationID: binding.authorizationID,
-                serverReference: serverReference
+                serverReference: serverReference, archiveProgram: archiveProgram
             )
             finishPreparation(requestID)
             if let previous { release(previous) }
@@ -421,6 +470,12 @@ public final class LiveTVPlaybackPreparation {
     public func close() async {
         let work = stopForDrain()
         await drain(work)
+    }
+
+    /// Capture only work that already exists. Waiting must not stop a subsequent tune.
+    public func pendingCleanup() -> Task<Void, Never> {
+        let work = StoppedWork(generation: generation, operations: Array(operations.values), cleanups: Array(cleanups.values))
+        return Task { await drain(work) }
     }
 
     /// Explicit, consented one-tuner recovery. The caller must match the current
@@ -603,12 +658,14 @@ public final class LiveTVPlaybackPreparation {
 
     private func finishPreparation(_ requestID: UUID) {
         guard generation == requestID else { return }
+        retainedForReplacement = nil
         preparingChannelID = nil
         preparingBinding = nil
     }
 
     private func cancelPreparation() {
         generation = UUID()
+        retainedForReplacement = nil
         preparingChannelID = nil
         preparingBinding = nil
         let abandoned = Array(pendingLeases.values)
@@ -625,6 +682,7 @@ public final class LiveTVPlaybackPreparation {
 
     private func retireCurrent() {
         let previous = currentLease
+        retainedForReplacement = nil
         current = nil
         currentBinding = nil
         currentLease = nil
@@ -644,8 +702,12 @@ public final class LiveTVPlaybackPreparation {
     private func release(_ lease: PreparedLiveTVLeaseOwner) -> Task<Void, Never> {
         if let pending = cleanups[lease.id] { return pending }
         let id = lease.id
-        let task = Task<Void, Never>.detached { [weak self] in
+        let closeTask = Task<Void, Never>.detached(priority: .userInitiated) {
             await lease.close()
+        }
+        leaseCloseTasks[id] = closeTask
+        let task = Task<Void, Never>.detached(priority: .userInitiated) { [weak self] in
+            await closeTask.value
             await self?.finishedCleanup(id)
         }
         cleanups[id] = task
@@ -656,6 +718,7 @@ public final class LiveTVPlaybackPreparation {
     }
 
     private func finishedCleanup(_ id: UUID) {
+        leaseCloseTasks.removeValue(forKey: id)
         cleanups.removeValue(forKey: id)
         iptvCleanupIDs.remove(id)
     }
@@ -680,10 +743,14 @@ public final class LiveTVPlaybackPreparation {
             charactersIn: "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
         )
         // CRLF is one Swift Character; HTTP control-byte checks must not use graphemes.
-        guard headers.allSatisfy({ name, value in
-            !name.isEmpty && name.unicodeScalars.allSatisfy(tokenCharacters.contains)
-                && !value.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 })
-        }) else { throw LiveTVPlaybackPreparationError.invalidResponse }
+        for (name, value) in headers {
+            guard !name.isEmpty, !value.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 }) else {
+                throw LiveTVPlaybackPreparationError.invalidResponse
+            }
+            for scalar in name.unicodeScalars where !tokenCharacters.contains(scalar) {
+                throw LiveTVPlaybackPreparationError.invalidResponse
+            }
+        }
     }
 }
 

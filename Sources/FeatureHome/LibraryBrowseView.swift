@@ -337,6 +337,11 @@ public struct LibraryBrowseView: View {
                 viewModel.applyWatchedState(mutation)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryTitleWatchStateDidCommit)) { note in
+            if let commit = note.object as? LibraryTitleWatchCommit {
+                viewModel.watchWriteDidCommit(commit)
+            }
+        }
         .task {
             guard BrowseDiagnostics.isEnabled else { return }
             BrowseDiagnostics.event("screen browse+")
@@ -433,6 +438,7 @@ public struct LibraryBrowseView: View {
             onSelect: onSelect
         )
         .adaptingPersonalVideoSlots(section.id != "continueWatching")
+        .mediaItemActionContext(.init(isWatchHistoryRow: section.isWatchHistory))
         .environment(\.plozzArtworkArea, recommendedRowArtworkArea(section))
         .navigationEntryFocus(.content)
     }
@@ -485,6 +491,7 @@ public struct LibraryBrowseView: View {
                     onSelect: onSelect
                 )
                 .adaptingPersonalVideoSlots(section.id != "continueWatching")
+                .mediaItemActionContext(.init(isWatchHistoryRow: section.isWatchHistory))
                 .environment(\.plozzArtworkArea, recommendedRowArtworkArea(section))
                 .navigationEntryFocus(.content)
             }
@@ -1298,7 +1305,7 @@ private struct LetterJumpBubble: View {
 
     var body: some View {
         Text(letter)
-            .font(.system(size: 140, weight: .heavy, design: .rounded))
+            .font(PlozzTypography.font(size: 140, weight: .heavy))
             .foregroundStyle(.white)
             .frame(width: 220, height: 220)
             .background(

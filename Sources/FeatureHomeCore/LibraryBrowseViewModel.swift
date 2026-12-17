@@ -128,6 +128,11 @@ public final class LibraryBrowseViewModel {
     public private(set) var recommendationState: LoadState<[LibrarySection]> = .idle
     public private(set) var recommendationDiagnostic: LibraryLoadDiagnostic?
     public var recommendationError: AppError? { recommendationDiagnostic?.failures.first?.error }
+    public var recommendationsServerUnreachable: Bool {
+        guard let failures = recommendationDiagnostic?.failures else { return false }
+        return Set(failures.map(\.section)) == [.continueWatching, .recommendations, .recentlyAdded]
+            && failures.allSatisfy { $0.error == .serverUnreachable }
+    }
     public var browseDiagnostic: LibraryLoadDiagnostic? { queryPresentation.failureDiagnostic }
     public var collectionProgress: LibraryCollectionProgress? { queryPresentation.collectionProgress }
     public var collectionScanIncomplete: Bool { queryPresentation.collectionScanIncomplete }
@@ -174,6 +179,7 @@ public final class LibraryBrowseViewModel {
     }
 
     private let provider: any MediaProvider
+    private let pendingWatchMutations: @Sendable () async -> [WatchMutation]
     private let containerID: String
     private let containerKind: MediaItemKind
     public let browseScope: LibraryBrowseScope
@@ -212,6 +218,13 @@ public final class LibraryBrowseViewModel {
     public var isMediaShare: Bool { provider.kind == .mediaShare }
     /// Stable share id used to select this grid's status from ShareScanStatusModel.
     public var sourceServerID: String { provider.session.server.id }
+    /// An aggregate's session represents its first source, not necessarily the one that failed.
+    public var singleSourceServer: MediaServer? {
+        if let aggregate = provider as? AggregatedLibraryProvider,
+           let first = aggregate.sources.first,
+           aggregate.sources.contains(where: { $0.accountID != first.accountID }) { return nil }
+        return provider.session.server
+    }
     public private(set) var errorServers: [MediaServer] = []
 
     private func failureServers(for error: Error) -> [MediaServer] {
@@ -316,9 +329,11 @@ public final class LibraryBrowseViewModel {
         browseScope: LibraryBrowseScope = .library,
         initialContentMode: LibraryContentMode? = nil,
         settingsNamespace: String? = nil,
-        presentation: LibraryPresentationSettingsModel? = nil
+        presentation: LibraryPresentationSettingsModel? = nil,
+        pendingWatchMutations: @escaping @Sendable () async -> [WatchMutation] = { [] }
     ) {
         self.provider = provider
+        self.pendingWatchMutations = pendingWatchMutations
         self.containerID = containerID
         self.containerKind = containerKind
         self.browseScope = browseScope
@@ -347,6 +362,32 @@ public final class LibraryBrowseViewModel {
             availableContentModes.contains($0) ? $0 : nil
         } ?? defaultMode
         if contentMode == .titles { restorePreferences() }
+        observeWatchHistory()
+    }
+
+    private func observeWatchHistory() {
+        guard let history = provider.trackerWatchHistory else { return }
+        withObservationTracking {
+            _ = history.revision
+        } onChange: { [weak self, weak history] in
+            Task { @MainActor in
+                guard let self, let history else { return }
+                self.observeWatchHistory()
+                let visible = self.browseVisible
+                self.cancelPendingQuery()
+                self.browseVisible = visible
+                self.recommendationGeneration += 1
+                self.recommendationWatchRevision += 1
+                self.recommendationsDirty = true
+                self.recommendationState = .idle
+                self.watchQueryDirty = true
+                for slot in self.slots.values {
+                    if let item = slot.item { slot.item = history.enabled ? history.project(item) : nil }
+                }
+                guard visible else { return }
+                await self.loadFirstPageIfNeeded()
+            }
+        }
     }
 
     /// The item at `index`, or `nil` if it hasn't been loaded yet (placeholder).
@@ -488,6 +529,7 @@ public final class LibraryBrowseViewModel {
             }
             if watchQueryDirty {
                 await querySession.invalidate(preservingFileFacts: true)
+                guard !Task.isCancelled, generation == loadGeneration else { return }
                 watchQueryDirty = false
             }
             let request = pageRequest(forPage: 0)
@@ -661,6 +703,7 @@ public final class LibraryBrowseViewModel {
     /// slots. Plex, Jellyfin, SMB, and future share transports all use this path, so
     /// badges and progress bars update immediately without a provider refetch.
     public func applyWatchedState(_ mutation: MediaItemMutation) {
+        guard let mutation = mutation.allowed(by: provider.trackerWatchHistory) else { return }
         var refreshEpisodeCounts = false
         for slot in slots.values {
             guard let item = slot.item else { continue }
@@ -673,9 +716,15 @@ public final class LibraryBrowseViewModel {
         }
         if case .loaded(var sections) = recommendationState {
             for index in sections.indices {
+                if mutation.dismissesWatchHistory, sections[index].isWatchHistory {
+                    sections[index].items.removeAll(where: mutation.targets)
+                }
                 sections[index].items = sections[index].items.map { mutation.applied(to: $0) }
             }
-            recommendationState = .loaded(sections)
+            if mutation.dismissesWatchHistory {
+                sections.removeAll { $0.isWatchHistory && $0.items.isEmpty }
+            }
+            recommendationState = sections.isEmpty ? .empty : .loaded(sections)
         }
         guard browseScope == .library else { return }
         watchQueryDirty = true
@@ -687,13 +736,42 @@ public final class LibraryBrowseViewModel {
                 await self.loadRecommendationsIfNeeded()
             }
         }
-        let dependsOnWatchState = [.unwatched, .inProgress].contains(filters.filter)
-            || [.progress, .plays, .lastPlayed].contains(sort.field)
-            || refreshEpisodeCounts
-        if browseVisible, contentMode == .titles, dependsOnWatchState {
-            watchRefreshTask?.cancel()
-            watchRefreshTask = Task { [weak self] in
-                await self?.refreshAfterCatalogChange(preservingFileFacts: true)
+        if refreshEpisodeCounts || queryDependsOnWatchState { scheduleWatchRefresh() }
+    }
+
+    public func watchWriteDidCommit(_ commit: LibraryTitleWatchCommit) {
+        guard browseScope == .library else { return }
+        func includes(_ kind: MediaItemKind) -> Bool {
+            kind == commit.kind || kind == .mixedLibrary || kind == .unknown
+        }
+        if let aggregate = provider as? AggregatedLibraryProvider {
+            guard aggregate.sources.contains(where: {
+                commit.accountIDs.contains($0.accountID) && includes($0.kind ?? containerKind)
+            }) else { return }
+        } else {
+            guard includes(containerKind), sourceAccountID.map(commit.accountIDs.contains) != false else { return }
+        }
+        watchQueryDirty = true
+        if queryDependsOnWatchState { scheduleWatchRefresh() }
+    }
+
+    private var queryDependsOnWatchState: Bool {
+        [.unwatched, .inProgress].contains(filters.filter) || [.progress, .plays, .lastPlayed].contains(sort.field)
+    }
+
+    private func scheduleWatchRefresh() {
+        guard browseVisible, contentMode == .titles else { return }
+        watchRefreshTask?.cancel()
+        let generation = loadGeneration
+        watchRefreshTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { watchRefreshTask = nil } }
+            guard generation == loadGeneration, browseVisible, contentMode == .titles else { return }
+            if state == .loading {
+                // A first page already in flight may have read the pre-write inventory.
+                await loadFirstPage()
+            } else {
+                await refreshAfterCatalogChange(preservingFileFacts: true)
             }
         }
     }
@@ -1043,7 +1121,11 @@ public final class LibraryBrowseViewModel {
     public func cancelPendingQuery() {
         browseVisible = false
         loadGeneration += 1
-        watchRefreshTask?.cancel()
+        if let watchRefreshTask {
+            watchQueryDirty = true
+            watchRefreshTask.cancel()
+            self.watchRefreshTask = nil
+        }
         firstPageTask?.cancel()
         firstPageTask = nil
         queryPresentation.firstPageLoading = false
@@ -1057,6 +1139,7 @@ public final class LibraryBrowseViewModel {
 
     public func cancelIndex() async {
         watchRefreshTask?.cancel()
+        watchRefreshTask = nil
         firstPageTask?.cancel()
         await querySession.invalidate(preservingFileFacts: true)
         filters = .all
@@ -1177,7 +1260,12 @@ public final class LibraryBrowseViewModel {
             try await provider.libraryRecentlyAddedPage(in: libraryID, kind: kind, startIndex: 0, limit: limit)
         }
         async let continueWatching = HTTPResponseDiagnostics.capture {
-            try await provider.continueWatching(limit: limit, inLibraries: [libraryID])
+            // The aggregate has no catalogue of its own. Its history reader proves
+            // membership separately in each underlying account and library.
+            if let aggregate = provider as? AggregatedLibraryProvider {
+                return try await aggregate.continueWatching(limit: limit, inLibraries: [libraryID])
+            }
+            return try await provider.viewerContinueWatching(accountID: accountID, limit: limit, inLibraries: [libraryID], separateNextUp: false)
         }
         async let hubs = HTTPResponseDiagnostics.capture {
             try await provider.libraryHubs(libraryID: libraryID, kind: kind, limit: limit)
@@ -1220,7 +1308,10 @@ public final class LibraryBrowseViewModel {
         case .failure(let error):
             record(error, section: .continueWatching, responses: watchingResult.responses, paging: watchingResult.paging,
                    transport: watchingResult.transport, http: watchingResult.http)
-            sections += previousSections.filter { $0.id == "continueWatching" }
+            if provider.trackerWatchHistory?.enabled != true,
+               (provider as? AggregatedLibraryProvider)?.sources.contains(where: { $0.provider.trackerWatchHistory?.enabled == true }) != true {
+                sections += previousSections.filter { $0.id == "continueWatching" }
+            }
         }
         switch hubResult.result {
         case .success(let hubs):
@@ -1271,6 +1362,18 @@ public final class LibraryBrowseViewModel {
         }
         guard !Task.isCancelled, generation == recommendationGeneration,
               watchRevision == recommendationWatchRevision else { return }
+        if provider.trackerWatchHistory?.enabled != true, sections.contains(where: \.isWatchHistory) {
+            let pending = await pendingWatchMutations()
+            guard !Task.isCancelled, generation == recommendationGeneration,
+                  watchRevision == recommendationWatchRevision else { return }
+            if !pending.isEmpty {
+                let history = HomeViewModel.PendingHistory(pending)
+                for i in sections.indices where sections[i].isWatchHistory {
+                    sections[i].items.removeAll(where: history.dismisses)
+                }
+                sections.removeAll { $0.isWatchHistory && $0.items.isEmpty }
+            }
+        }
         let firstError = failures.first?.error
         errorServers = failedServers
         recommendationDiagnostic = failures.isEmpty ? nil : .init(provider: provider.kind, failures: failures)
@@ -1654,8 +1757,7 @@ public final class LibraryBrowseViewModel {
 
     /// Stamps an item with this library's owning account (if any).
     private func tagged(_ item: MediaItem) -> MediaItem {
-        guard let sourceAccountID else { return item }
-        return item.taggingSource(sourceAccountID)
+        provider.projectingWatchHistory(sourceAccountID.map(item.taggingSource) ?? item)
     }
 
     private func noteInteractiveBrowseActivity() async {

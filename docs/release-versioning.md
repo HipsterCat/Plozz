@@ -20,7 +20,14 @@ Use no leading zeros in build values. The first component is 1–9999 and later
 components are 0–99. Trailing zero components are numerically equivalent, so
 `51.1` and `51.1.0` cannot identify separate releases.
 
-Keep Apple's existing version series unless deliberately starting a new one.
+Keep Apple's existing version series only while it is open on **both** platforms.
+Compare the proposed Apple version with each platform's approved App Store
+versions before choosing an incremental release. An available TestFlight build
+does not mean Apple still accepts uploads for that version. If either platform
+has already approved it or a newer version, select and approve a newer Apple
+version for both. A higher build number alone cannot reopen a version.
+The beta lane checks App Store records before archiving and again before either
+upload. It stops on missing platform history and never edits App Store records.
 Apple says later external-testing builds of the same version **might not** need
 full review; this is not a guarantee. The beta lane still submits required review.
 See [Apple's external-testing guidance](https://developer.apple.com/help/app-store-connect/test-a-beta-version/invite-external-testers/).
@@ -44,6 +51,8 @@ Apple version. New entries use `YYYY.M.D` and an explicit three-part
 `marketingVersion`. The public date matches `releasedAt`; build numbers uniquely
 identify releases and order same-day updates. History continues to group notes
 by public date, while startup announcements track unseen release IDs/builds.
+An older Apple version can receive a later-dated App Store hotfix. Keep its
+original notes in build order; public dates are monotonic within each Apple version.
 
 ```sh
 # Read-only date proposal; never allocates a build or modifies the catalog.
@@ -146,7 +155,7 @@ withdraw a submission or blindly reupload binaries to retry screenshots.
 `PLOZZ_MARKETING_VERSION` is an intentional Apple-version override, not the public
 release label. With a selected release it must match the catalog's Apple version.
 Never use that override merely to change the date shown in the app. Both platforms
-and Top Shelf share the Apple version/build; apps additionally bake `PlozzReleaseVersion`
+and their extensions share the Apple version/build; apps additionally bake `PlozzReleaseVersion`
 and `PlozzReleaseID`. About uses the public label; diagnostic reports retain the
 Apple version/build too. Crash-report and protocol version fields retain Apple's
 version identity.
@@ -165,11 +174,19 @@ Update the file when switching the worktree to a different task.
 
 The generator bakes this display-only value as `PlozzDevelopmentFeature`.
 Release configurations and selected distribution identities always suppress it.
-`CFBundleVersion`, Top Shelf parity, crash/protocol identifiers and release
+`CFBundleVersion`, extension parity, crash/protocol identifiers and release
 number allocation remain numeric and unchanged.
 
 Before uploading, both distribution lanes check both exported IPAs' platform, identifier,
 Apple version/build, and public release version/ID. A mismatch stops both uploads.
+
+The canonical iOS archive embeds `PlugIns/PlozzWidgets.appex`
+(`com.thatcube.Plozz.Widgets`). In Certificates, Identifiers & Profiles, the host
+and widget IDs must both be assigned to `group.com.thatcube.Plozz`. WidgetKit
+does not need a separate App Store listing. Verify the app and widget signatures
+and their embedded profiles grant that exact group before distributing a new
+widget build. Do not copy the host's iCloud or Push entitlements to the widget.
+
 After delivery, tags pad the first build component and preserve hotfix suffixes:
 `release/051`, `release/051.1`, or `release/051.1.1`. Existing tags are never
 overwritten; changelogs compare with the preceding numeric release tag.
@@ -178,3 +195,13 @@ use the public date and build. Inspect `.build/testflight-uploads/` and both pla
 actual App Store Connect availability before reporting success. After partial
 success, never blindly rerun `beta`, increment the build, or reupload: reconcile
 the recorded per-platform outcomes first.
+
+GitHub **Latest** follows what is public on the App Store, not uploads or beta
+review. An App Store upload reuses its release or creates a prerelease. The
+hourly **Sync App Store releases** workflow also catches publication directly
+in App Store Connect. It reads the live version and linked build separately
+for Apple TV and iPhone/iPad and verifies each tag's release catalog. When
+platforms differ, both live tags are stable and the newest Apple version/build
+is Latest. TestFlight-only releases remain prereleases. The sync preserves
+release assets and existing notes and won't publish a draft or infer a missing
+source tag. Use the workflow's manual dispatch to reconcile sooner.

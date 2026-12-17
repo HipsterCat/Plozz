@@ -1,4 +1,5 @@
 #if os(iOS)
+import CoreModels
 import PlozzCoreUI
 import SwiftUI
 import UIKit
@@ -24,14 +25,13 @@ struct PlayerOverflowSurface: UIViewRepresentable {
 /// Builds a native menu only when opened, not on the player's clock updates.
 public struct PlayerOptionsMenuButton: UIViewRepresentable {
     public enum Kind {
-        case playbackOptions, settings, audio, subtitles, speed, video
+        case playbackOptions, settings, audio, subtitles, video
 
         var symbol: String {
             switch self {
             case .playbackOptions, .settings: "ellipsis"
             case .audio: PlayerControls.Category.audio.icon
             case .subtitles: PlayerControls.Category.subtitles.icon
-            case .speed: "speedometer"
             case .video: PlayerControls.Category.playback.icon
             }
         }
@@ -42,7 +42,6 @@ public struct PlayerOptionsMenuButton: UIViewRepresentable {
             case .settings: "Playback settings"
             case .audio: "Audio"
             case .subtitles: "Subtitles"
-            case .speed: "Playback Speed"
             case .video: "Video"
             }
         }
@@ -53,17 +52,18 @@ public struct PlayerOptionsMenuButton: UIViewRepresentable {
             case .settings: "player-settings"
             case .audio: "player-audio"
             case .subtitles: "player-subtitles"
-            case .speed: "player-playback-speed"
             case .video: "player-video"
             }
         }
     }
 
     private let kind: Kind
-    private let valueTitle: String?
     private var overflowOrigin: PlayerOverflowOrigin?
+    private var circadianSettings: NightShiftSettings?
+    private var volumeBoost: PlayerVolumeBoost?
+    private var needsSpatialChoice = false
     private let accessibilityIdentifier: String
-    private let makeMenu: @MainActor () -> UIMenu?
+    private let makeMenu: @MainActor (UIButton) -> UIMenu?
     private let onPresentationChange: @MainActor (UUID, Bool) -> Void
     @Environment(\.locale) private var locale
 
@@ -74,21 +74,18 @@ public struct PlayerOptionsMenuButton: UIViewRepresentable {
         onPresentationChange: @escaping @MainActor (Bool) -> Void
     ) {
         self.kind = kind
-        self.valueTitle = nil
         self.accessibilityIdentifier = accessibilityIdentifier ?? kind.identifier
-        self.makeMenu = makeMenu
+        self.makeMenu = { _ in makeMenu() }
         self.onPresentationChange = { _, presented in onPresentationChange(presented) }
     }
 
     public init(
         kind: Kind = .playbackOptions,
-        valueTitle: String? = nil,
         accessibilityIdentifier: String? = nil,
-        makeMenu: @escaping @MainActor () -> UIMenu?,
+        makeMenu: @escaping @MainActor (UIButton) -> UIMenu?,
         onPresentationChange: @escaping @MainActor (UUID, Bool) -> Void
     ) {
         self.kind = kind
-        self.valueTitle = valueTitle
         self.accessibilityIdentifier = accessibilityIdentifier ?? kind.identifier
         self.makeMenu = makeMenu
         self.onPresentationChange = onPresentationChange
@@ -100,14 +97,18 @@ public struct PlayerOptionsMenuButton: UIViewRepresentable {
         return copy
     }
 
+    func refreshingOptions(circadian: NightShiftSettings?, audio: PlayerAudioEffects?) -> Self {
+        var copy = self
+        copy.circadianSettings = circadian
+        copy.volumeBoost = audio?.volumeBoost
+        copy.needsSpatialChoice = audio?.spatialBoostPrompt != nil
+        return copy
+    }
+
     public func makeUIView(context: Context) -> UIButton {
         let button = PlayerOptionsMenuControl(type: .system)
-        if valueTitle == nil {
-            button.setImage(UIImage(systemName: kind.symbol,
-                                    withConfiguration: UIImage.SymbolConfiguration(textStyle: .title3)), for: .normal)
-        } else {
-            button.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 16, weight: .semibold)
-        }
+        button.setImage(UIImage(systemName: kind.symbol,
+                                withConfiguration: UIImage.SymbolConfiguration(textStyle: .title3)), for: .normal)
         button.tintColor = context.environment.playerControlTint
         // Scope the native media menu's light labels to its owner, never the player or sheets.
         button.overrideUserInterfaceStyle = .dark
@@ -122,9 +123,15 @@ public struct PlayerOptionsMenuButton: UIViewRepresentable {
     public func updateUIView(_ uiView: UIButton, context: Context) {
         guard let button = uiView as? PlayerOptionsMenuControl else { return }
         button.tintColor = context.environment.playerControlTint
-        button.menuProvider = makeMenu
-        button.setTitle(valueTitle, for: .normal)
-        button.accessibilityValue = valueTitle
+        button.menuProvider = { [weak button] in
+            guard let button else { return nil }
+            return makeMenu(button)
+        }
+        if needsSpatialChoice, button.presentedMenu != nil {
+            button.presentationInteraction?.dismissMenu()
+        } else {
+            button.updateOptions(circadian: circadianSettings, volumeBoost: volumeBoost)
+        }
         let owner = button.presentationOwner
         button.onPresentationChange = { onPresentationChange(owner, $0) }
         var label = kind.label
@@ -178,7 +185,7 @@ final class PlayerOptionsMenuControl: UIButton {
 
     override var intrinsicContentSize: CGSize {
         let size = super.intrinsicContentSize
-        return CGSize(width: max(44, size.width + (currentTitle == nil ? 0 : 8)), height: max(44, size.height))
+        return CGSize(width: max(44, size.width), height: max(44, size.height))
     }
 
     let presentationOwner = UUID()
@@ -186,6 +193,27 @@ final class PlayerOptionsMenuControl: UIButton {
     var onPresentationChange: (@MainActor (Bool) -> Void)?
     private var snapshot: UIMenu?
     var presentedMenu: UIMenu? { overflowAnchor?.presentedMenu ?? snapshot }
+    private var circadianSettings: NightShiftSettings?
+    private var volumeBoost: PlayerVolumeBoost?
+
+    func updateOptions(circadian: NightShiftSettings?, volumeBoost: PlayerVolumeBoost?) {
+        guard circadian != circadianSettings || volumeBoost != self.volumeBoost else { return }
+        circadianSettings = circadian
+        self.volumeBoost = volumeBoost
+        let owner = overflowAnchor ?? self
+        guard owner.snapshot != nil, let menu = menuProvider?() else { return }
+        owner.snapshot = menu
+        // UIKit asks separately for the root and every open submenu. Replacing
+        // each by its stable ID keeps the active submenu open through adjustments.
+        func replacement(for visible: UIMenu, in candidate: UIMenu) -> UIMenu? {
+            if candidate.identifier == visible.identifier { return candidate }
+            for case let child as UIMenu in candidate.children {
+                if let match = replacement(for: visible, in: child) { return match }
+            }
+            return nil
+        }
+        owner.contextMenuInteraction?.updateVisibleMenu { replacement(for: $0, in: menu) ?? $0 }
+    }
 
     override func contextMenuInteraction(
         _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
