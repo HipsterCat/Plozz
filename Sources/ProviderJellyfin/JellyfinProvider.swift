@@ -7,7 +7,7 @@ import CoreNetworking
 /// Holds an authenticated `JellyfinClient` and maps Jellyfin DTOs onto the
 /// provider-agnostic `CoreModels` types. Feature modules depend only on
 /// `MediaProvider`; this is the single place Jellyfin specifics live.
-public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProviding, SeriesResumeProviding, SeriesIdentityProviding, AuthenticatedHTTPOriginProviding, ServerAddressUpdating {
+public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProviding, SeriesResumeProviding, SeriesIdentityProviding, AuthenticatedHTTPOriginProviding, ServerAddressUpdating, EpisodeListingEvidenceProviding {
     public var playbackInventoryRequiresEnrichment: Bool { true }
 
     public let kind: ProviderKind
@@ -97,7 +97,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
             MediaLibrary(
                 id: dto.Id,
                 title: dto.Name ?? "Library",
-                kind: Self.kind(forCollectionType: dto.CollectionType),
+                kind: libraryKind(for: dto),
                 // A view with no name of its own gets ours, so it is copy.
                 synthesizedName: dto.Name == nil ? .generic : nil,
                 imageURL: Self.imageURL(for: dto, kind: .primary, maxWidth: 400, client: client),
@@ -894,11 +894,33 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
     }
 
     public func children(of itemID: String) async throws -> [MediaItem] {
-        let children = try await client.children(
-            userID: session.userID,
-            parentID: itemID
-        ).map(map(item:))
-        return Self.canonicalChildOrder(children)
+        try await episodeListing(containerID: itemID, seriesID: nil).items
+    }
+
+    public func episodes(inSeason seasonID: String, ofSeries seriesID: String) async throws -> [MediaItem] {
+        try await episodeListing(containerID: seasonID, seriesID: seriesID).items
+    }
+
+    public func episodeListing(containerID: String, seriesID: String?) async throws -> EpisodeChildListing {
+        let response: [BaseItemDto]
+        let origin: EpisodeRailDiagnostic.List.Origin
+        if kind == .jellyfin, let seriesID {
+            response = try await client.episodes(userID: session.userID, seriesID: seriesID, seasonID: containerID)
+            origin = .seasonRequest
+        } else {
+            response = try await client.children(userID: session.userID, parentID: containerID)
+            origin = .childrenRequest
+        }
+        var returnedEpisodes = 0
+        let children = response.compactMap { dto -> MediaItem? in
+            let child = map(item: dto)
+            if child.kind == .episode { returnedEpisodes += 1 }
+            return child.isMetadataOnlyEpisode ? nil : child
+        }
+        return EpisodeChildListing(
+            items: origin == .seasonRequest ? children : Self.canonicalChildOrder(children),
+            evidence: .init(origin: origin, returnedEpisodes: returnedEpisodes)
+        )
     }
 
     /// Emby and Jellyfin can apply `SortName` differently (e.g. Episode 10 before
@@ -1310,6 +1332,7 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         switch kind {
         case .movie: return (true, ["Movie"])
         case .series: return (true, ["Series"])
+        case .mixedLibrary: return (true, ["Movie", "Series"])
         case .episode: return (true, ["Episode"])
         default: return (false, [])
         }
@@ -2974,11 +2997,13 @@ public struct JellyfinProvider: LibraryItemBatchProviding, ServerRatingsProvidin
         }
     }
 
-    private static func kind(forCollectionType type: String?) -> MediaItemKind {
-        switch type {
+    private func libraryKind(for view: BaseItemDto) -> MediaItemKind {
+        switch view.CollectionType?.lowercased() {
         case "movies": return .movie
         case "tvshows": return .series
         case "boxsets": return .collection
+        case nil, "", "mixed":
+            return kind == .emby && view.Type == "CollectionFolder" ? .mixedLibrary : .folder
         default: return .folder
         }
     }

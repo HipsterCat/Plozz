@@ -31,6 +31,12 @@ cached episode.
 
 ## Consistent navigation
 
+On a person page, **Known for** and the owned-library shelves use the same
+credit. A matching catalog ID connects translated titles without changing the
+library item that opens. Catalog names follow the display language with English
+as fallback; custom library names and server artwork stay intact. Returning to a
+person page resumes an interrupted catalog lookup without reloading owned credits.
+
 Ordinary Search, Home, Continue Watching, library and recommendation navigation
 use the same source-ranking policy. A library origin identifies an otherwise
 untagged seed's account; it is not a source preference. Equivalent sources use
@@ -395,6 +401,8 @@ records on both platforms; error dialogs, playback routing and timeouts are unch
   existing focus-restoration behavior rather than claiming Play again.
   Series with loose episodes but no season tabs retain the same browser-stage
   spacing, so the Episodes heading cannot overlap the resting hero action.
+  Enlarged episode captions grow the rail downward. They do not center taller
+  cards across the upper rail edge or move the browser's focus anchor.
   Episode-rail re-entry measures the remembered card before revealing it.
   An already-visible card keeps its horizontal position instead of snapping to
   the leading edge when focus moves to Seasons, the hero, or lower details.

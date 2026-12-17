@@ -78,7 +78,21 @@ treatment, including lightening near-black monochrome ink on dark plates.
 Large preview artwork, mobile logo sizing,
 and custom-focus backing treatments keep their existing presentation.
 
-Source details offers **Refresh guide**, which revalidates the guide without
+Settings → Sources and the guide's account-backed source rows open the same
+profile source editor. **Show in guide** changes only that enrollment, not the
+account's library selection. **Manage channels** shows only channels belonging
+to that enrollment and edits this profile's visibility preferences. The disclosure
+and refresh actions use the shared Settings rows. The last refresh time sits
+beneath the guide status, on the same text keyline rather than in a separate row.
+On Apple TV, the status row uses the same content insets as the neighboring
+controls, including the trailing channel count.
+Guide lists use a profile's source label when set, otherwise the saved Live TV name. An
+account no longer available to the profile is not listed. Standalone URL and
+file playlists keep their own editors and parental approval controls. Eligible
+legacy playlist accounts can be restored explicitly from Settings → Sources;
+displaying a saved enrollment does not grant account access.
+
+An enrolled IPTV account offers **Refresh guide**, which revalidates the guide without
 refreshing the playlist or interrupting playback. Existing listings survive a
 failed refresh. Completion distinguishes missing guide configuration, no current
 listings, successful matching and failure; displayed matching counts cover the
@@ -225,9 +239,8 @@ navigation. Apple TV supports the top tabs, native sidebar and custom
 navigation rail variations; iPhone/iPad expose the same destination in their
 tab shell. Device installation must be authorized; a build alone does not
 install anything.
-Navigation uses the plain **Live TV** label in every style. The source-setup
-introduction carries a small, secondary **Experimental** note on both platforms,
-without a warning dialog or an extra confirmation step.
+Navigation uses the plain **Live TV** label in every style. Empty-source setup
+opens directly to the choices, without a warning dialog or confirmation step.
 
 On iPhone and iPad, the initial category directory shows **All** or the selected
 source's name in headline weight. The source menu stays on that first screen,
@@ -475,6 +488,10 @@ normal retry backoff. Once discovery finishes, the active guide rechecks source
 authorization and warms the recovered listings without requiring another source
 reload. Old imported-file accounts whose guide addresses were
 never retained require a replacement file or a custom guide URL.
+
+When the guide loads, only enabled server enrollments for the current viewer
+are eligible for connection warmup. Xtream can authenticate and warm its origin;
+playlist URLs and imported files are not fetched for warmup.
 
 Xtream and playlist playback follow provider-issued HTTP(S) redirects to
 delivery servers automatically, including changing hosts/ports and URLs carrying
@@ -1023,14 +1040,11 @@ compatibility; new account/file imports use the disk-backed path.
 
 Source setup appears only after the initial source reload, server enrollment,
 and library-catalog restoration have established that there are no channels.
-Onboarding reveals the same full-page background as the guide instead of painting
-an inset Settings-colored panel. On tvOS, the page owns the gradient behind the
-top navigation and source choices; empty setup has no video-legibility scrim.
-Source choices use the shared detail-card controls and page-aligned gradient
-surface, with solid fills when gradients or transparency are disabled.
-On iPhone and iPad, source icons use the theme accent; server-enrollment status
-sits below a divider as secondary context.
-Light, dark, black, and the gradient-background preference remain respected.
+The setup mesh uses the current profile and accounts' last displayed Home artwork
+colors, or a subtle Plozz tint if Home hasn't supplied any. Setup doesn't load
+Home or fetch artwork. The mesh follows the theme, stays still with Reduce Motion,
+and disappears when gradient backgrounds are off. Empty setup has no video scrim.
+Reduce Transparency replaces the native glass with a solid panel.
 Pending catalogs keep the page layout in place with non-focusable skeletons for
 the info artwork/text, category column, channel logos, and programme cells. They
 share the loaded guide's sizes/insets and Home's neutral fills/shimmer, including
@@ -1050,10 +1064,14 @@ outline stays fully visible, including in right-to-left layouts.
 An empty configuration does not contact a public feed or play an unsolicited
 channel. Add your own M3U playlist or use an authorized
 connected server. Plozz does not provide or offer a public channel catalog.
-Setup uses matching source cards with an icon, description and explicit action.
-Cards share their width and height in a row, and stack when space or larger text
-requires it. Plozz channels uses the same card treatment for its automatic
-library-lineup enable flow; custom channel creation is secondary.
+On wide Apple TV layouts, **Set up Live TV** spans two lines, centered vertically
+beside the choices inside one rounded glass panel. At narrow widths and
+accessibility text sizes the heading sits above them without a forced line break.
+Each choice has one label and a plain forward chevron. Inset dividers separate
+the rows; only the focused row gets a filled highlight. Choose **M3U playlist
+or Xtream**, **Jellyfin, Emby, Plex** (one server action), or **Automatically
+generate channels from your libraries** when library setup is available.
+Custom channel creation remains secondary.
 Enabled sources are combined;
 adding one does not replace another. Channels become available before guide
 loading finishes. There is one unified
@@ -1178,10 +1196,9 @@ reported as received, not interpreted as proof that an IPTV trial expired.
 When embedded in a native List, the iPhone/iPad Sources pane clears its row's
 background, separator, and extra insets, so the shared settings gradient and
 group keylines continue through the whole page rather than an opaque inner panel.
-The mobile welcome screen uses compact, whole-row choices instead of tall cards
-with duplicate action footers. Source cards use the detail page's shared adaptive
-surface: a theme-aware gradient wash and edge, or an opaque surface when gradients
-or transparency are disabled. IPTV setup uses the same settings-page background
+The mobile welcome screen places its heading above a single rounded glass panel.
+Inset dividers separate full-width buttons without adding row backgrounds or
+shadows. IPTV setup uses the same settings-page background
 as the other setup sheets. The media-server choice identifies Jellyfin, Emby, and
 Plex without implying Plex is limited to guide listings. Actual server setup,
 permissions, and playback availability are checked during enrollment and tuning.

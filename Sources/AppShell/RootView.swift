@@ -154,6 +154,20 @@ public struct RootView: View {
     /// lifetime so every detail destination under the same identity shares one
     /// instance and a switch of identity reads from a different on-disk scope.
     @State private var detailCacheFactory = DetailSnapshotCacheFactory()
+    @State private var episodeDiagnosticBox = LazyViewState<EpisodeRailDiagnosticStore>()
+
+    private var episodeDiagnosticStore: EpisodeRailDiagnosticStore? {
+        guard appState.isActiveProfileAuthorized else {
+            episodeDiagnosticBox.discard { $0.invalidate() }
+            return nil
+        }
+        let key = HomeRuntimeScope.homeScopeKey(
+            profileID: appState.profilesModel.activeProfileID,
+            accounts: appState.accountsProviders.homeAccounts.map(\.account),
+            plexIdentityGeneration: appState.plexHomeUsers.plexIdentityGeneration
+        )
+        return episodeDiagnosticBox.value(forKey: key, onDiscard: { $0.invalidate() }) { EpisodeRailDiagnosticStore() }
+    }
 
     @MainActor
     public init(
@@ -207,6 +221,7 @@ public struct RootView: View {
     }
 
     private func setUpPendingServer(_ descriptor: SyncedAccountDescriptor) {
+        guard let descriptor = appState.accountsProviders.scopedSetupDescriptors([descriptor]).first else { return }
         if descriptor.provider.permitsCredentialTransfer {
             showSyncReceiveFromSettings = true
         } else if let baseURL = descriptor.candidateBaseURLs.first {
@@ -354,7 +369,8 @@ public struct RootView: View {
         if providerSetupRouter.addressAccount != nil { requests.append(.serverAddresses) }
         if providerSetupRouter.reauthenticationAccount != nil { requests.append(.accountRecovery) }
         if startupPresentationReady && nextFeatureIntroduction == nil && startupNotesPrepared,
-           appState.cloudSyncUI.pendingServerPrompt != nil {
+           let descriptor = appState.cloudSyncUI.pendingServerPrompt,
+           !appState.accountsProviders.scopedSetupDescriptors([descriptor]).isEmpty {
             requests.append(.newServer)
         }
         return requests
@@ -489,7 +505,8 @@ public struct RootView: View {
                     account: account, store: appState.accountsProviders.accountStore,
                     isAuthorized: {
                         appState.profilesModel.activeProfileID == profileID
-                            && !appState.profileFlow.managementRequiresParentalPIN
+                            && appState.isActiveProfileAuthorized && !appState.profileFlow.managementRequiresParentalPIN
+                            && appState.accountsProviders.activeAccountIDs.contains(account.id)
                     },
                     onChanged: { appState.accountsProviders.reloadAccounts(updatingServerAddressesFor: account.id) }
                 )
@@ -503,6 +520,7 @@ public struct RootView: View {
                         isAuthorized: {
                             appState.isLiveTVProfileAuthorized
                                 && !appState.profileFlow.managementRequiresParentalPIN
+                                && appState.accountsProviders.activeAccountIDs.contains(account.id)
                         },
                         onComplete: {
                             providerSetupRouter.reauthenticationAccount = nil
@@ -522,7 +540,8 @@ public struct RootView: View {
                 }
             }
         case .newServer:
-            if let descriptor = appState.cloudSyncUI.pendingServerPrompt {
+            if let raw = appState.cloudSyncUI.pendingServerPrompt,
+               let descriptor = appState.accountsProviders.scopedSetupDescriptors([raw]).first {
                 VStack(spacing: 24) {
                     Text("New server from your other device").font(.title2.bold())
                     Text("“\(descriptor.serverName)” is set up on another device. Sign in to watch it here — your login stays private to each device. You can also find it later under Settings ▸ iCloud Sync.")
@@ -628,6 +647,16 @@ public struct RootView: View {
             }
         }
         .seerRequestDestination(appState.seerService)
+        .environment(\.episodeRailDiagnostics, episodeDiagnosticStore)
+        .environment(\.diagnosticSubmissionForm, IssueDiagnosticSubmissionForm(
+            sharingEnabled: Binding(
+                get: { appState.crashReportingModel.isEnabled },
+                set: { appState.crashReportingModel.isEnabled = $0; reconcileCrashReporting() }
+            ),
+            isConfigured: crashReporting.isConfigured
+        ) { [store = episodeDiagnosticStore] note, issue in
+            await CrashDiagnostics.send(note: note, issue: issue, episodeRail: store?.lastSelection)
+        })
         .signInSyncPermission(
             appState.providerCredentialSync.publicationPermission,
             canPresent: startupPresentationReady && rootPresentation.active == nil
@@ -671,10 +700,8 @@ public struct RootView: View {
         LaunchView { startupLogoIntroCompleted = true }
     }
 
-    private var appContent: some View {
-        let _ = plozzPrintChanges { Self._printChanges() }
-        let requests = presentationRequests
-        return ZStack {
+    private var routedContent: some View {
+        ZStack {
             // After the intro, profile setup outranks the global session machine. Add-user auth
             // temporarily moves that machine to `.onboarding`, but setup must
             // remain mounted underneath so its exact NavigationStack path
@@ -843,6 +870,7 @@ public struct RootView: View {
                                 plexIdentityGeneration:
                                     appState.plexHomeUsers.plexIdentityGeneration
                             ),
+                            topShelf: appState.topShelfPublication,
                             pendingPlay: appState.pendingPlay,
                             screenshotDirector: appState.screenshotDirector
                         ),
@@ -903,7 +931,7 @@ public struct RootView: View {
                         },
                         onSyncNow: { appState.syncCloudNow() },
                         syncRepair: syncRepairActions,
-                        pendingSyncedServers: appState.cloudSyncUI.pendingSyncedServers,
+                        pendingSyncedServers: appState.accountsProviders.scopedSetupDescriptors(appState.cloudSyncUI.pendingSyncedServers),
                         onIgnorePendingServer: { appState.ignorePendingSyncedServer($0) },
                         onSetUpPendingServer: setUpPendingServer,
                         admissionContext: appState.admissionContext,
@@ -934,6 +962,12 @@ public struct RootView: View {
             }
             }
         }
+    }
+
+    // Keep the route, appearance and lifecycle types bounded. Resolving them as one
+    // nested ModifiedContent type overflowed the main-thread stack at launch on tvOS.
+    private var setupContent: some View {
+        AnyView(routedContent)
         .modifier(AccountSetupOverlay(
             appState: appState, deviceColorScheme: systemColorScheme,
             presentationEnabled: !showsStartupLogo && !settingsCoverPresented,
@@ -981,6 +1015,14 @@ public struct RootView: View {
         .environment(
             \.versionPickerAudioLanguage,
             appState.profileSettings.playbackModel.settings.audioLanguagePreference.explicitLanguageCode
+        )
+    }
+
+    private var themedContent: some View {
+        AnyView(setupContent)
+        .transientStatusOverlay(
+            presenter: appState.transientStatusPresenter,
+            palette: resolvedPalette
         )
         // `dynamicTypeSize` is read here on purpose: PlozzMetrics samples its
         // typography once at construction, so this dependency is what makes the
@@ -1058,10 +1100,12 @@ public struct RootView: View {
         // device scheme and `.system` can follow it (and switching away from a
         // forced scheme never gets stuck).
         .environment(\.colorScheme, resolvedPalette.isLight ? .light : .dark)
-        .transientStatusOverlay(
-            presenter: appState.transientStatusPresenter,
-            palette: resolvedPalette
-        )
+    }
+
+    private var appContent: some View {
+        let _ = plozzPrintChanges { Self._printChanges() }
+        let requests = presentationRequests
+        return AnyView(themedContent)
         // Resumes setup that was abandoned part-way — quit mid-flow, or synced
         // from a device where it was never finished. The gate is persisted, so a
         // profile left behind it would otherwise never import a watchlist at all.
@@ -1098,6 +1142,7 @@ public struct RootView: View {
                 .environment(appState.profilesModel)
         }
         .task {
+            appState.topShelfPublication.start()
             while case .launching = appState.state {
                 let namespace = appState.profilesModel.activeNamespace
                 await HomeContentPrewarmer.shared.prepare {
@@ -1270,7 +1315,7 @@ private enum OnboardingPage: Equatable {
         switch step {
         case .selectingServer:
             self = .selectingServer(canReturnToApp: canReturnToApp)
-        case let .authenticating(server):
+        case let .authenticating(server, _):
             self = .authenticating(server)
         case .selectPlexUser:
             self = .selectPlexUser(plexUserSelection)
@@ -1332,6 +1377,7 @@ struct OnboardingFlowView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var displayedPage: OnboardingPage
+    @State private var sourceSetupGeneration: Int
     @State private var pendingPage: OnboardingPage?
     @State private var navigationDirection: OnboardingNavigationDirection = .forward
     @State private var isTransitioning = false
@@ -1350,6 +1396,7 @@ struct OnboardingFlowView: View {
         self.deviceColorScheme = deviceColorScheme
         self.onSetUpFromAnotherDevice = onSetUpFromAnotherDevice
         self.onAppearanceSelected = onAppearanceSelected
+        _sourceSetupGeneration = State(initialValue: appState.profilesModel.selectionGeneration)
         _displayedPage = State(initialValue: OnboardingPage(
             step: step,
             canReturnToApp: canReturnToApp,
@@ -1362,6 +1409,7 @@ struct OnboardingFlowView: View {
             OnboardingPageContent(
                 page: displayedPage,
                 appState: appState,
+                generation: sourceSetupGeneration,
                 deviceColorScheme: deviceColorScheme,
                 onSetUpFromAnotherDevice: onSetUpFromAnotherDevice,
                 onAppearanceSelected: onAppearanceSelected
@@ -1436,12 +1484,14 @@ struct OnboardingFlowView: View {
 private struct OnboardingPageContent: View {
     let page: OnboardingPage
     let appState: AppState
+    let generation: Int
     let deviceColorScheme: ColorScheme
     var onSetUpFromAnotherDevice: (() -> Void)?
     var onAppearanceSelected: (() -> Void)?
 
     @ViewBuilder
     var body: some View {
+        let permitsSetup = { appState.permitsSourceSetup(generation: generation) }
         switch page {
         case let .selectingServer(canReturnToApp):
             AddAccountView(
@@ -1452,14 +1502,18 @@ private struct OnboardingPageContent: View {
                 reconnectingIPTV: appState.pendingIPTVAccount.map {
                     $0.session(token: appState.accountsProviders.accountStore.token(for: $0.id) ?? "")
                 },
-                signedInServers: appState.signedInServers,
-                onMediaBrowserServerSelected: { server in appState.selectServer(server) },
-                onPlexAuthenticated: { session in appState.didAuthenticatePlex(session) },
-                onIPTVAuthenticated: { [profileID = appState.profilesModel.activeProfileID,
-                                       previous = appState.pendingIPTVAccount] session in
-                    guard appState.profilesModel.activeProfileID == profileID,
+                onMediaBrowserServerSelected: { server in
+                    guard permitsSetup() else { return }
+                    appState.selectServer(server)
+                },
+                onPlexAuthenticated: { session in
+                    guard permitsSetup() else { throw AppError.cancelled }
+                    guard appState.didAuthenticate(session) else { throw AppError.invalidResponse }
+                },
+                onIPTVAuthenticated: { [previous = appState.pendingIPTVAccount] session in
+                    guard permitsSetup(),
                           previous.map({ original in
-                              appState.accountsProviders.accounts.contains {
+                              appState.accountsProviders.navigationAccounts.contains {
                                   $0.id == original.id && $0.credentialRevision == original.credentialRevision
                               }
                           }) != false,
@@ -1467,12 +1521,16 @@ private struct OnboardingPageContent: View {
                         throw IPTVAuthViewModel.CompletionError.persistence
                     }
                 },
-                onSubsonicAuthenticated: { [profileID = appState.profilesModel.activeProfileID] session in
-                    guard appState.profilesModel.activeProfileID == profileID else { throw AppError.cancelled }
+                onSubsonicAuthenticated: { session in
+                    guard permitsSetup() else { throw AppError.cancelled }
                     guard appState.didAuthenticate(session) else { throw AppError.invalidResponse }
                 },
-                onPlexAuthenticatedMany: { sessions in appState.didAuthenticatePlexMany(sessions) },
+                onPlexAuthenticatedMany: { sessions in
+                    guard permitsSetup() else { throw AppError.cancelled }
+                    guard appState.didAuthenticatePlexMany(sessions) else { throw AppError.invalidResponse }
+                },
                 onShareConfigured: { draft in
+                    guard permitsSetup() else { return }
                     appState.didConfigureShare(
                         host: draft.host,
                         port: draft.port,
@@ -1485,6 +1543,7 @@ private struct OnboardingPageContent: View {
                     )
                 },
                 onWebDAVShareConfigured: { config in
+                    guard permitsSetup() else { return }
                     appState.didConfigureWebDAVShare(
                         baseURL: config.baseURL,
                         auth: config.auth,
@@ -1494,6 +1553,7 @@ private struct OnboardingPageContent: View {
                     )
                 },
                 onMediaShareConfigured: { result in
+                    guard permitsSetup() else { return }
                     switch result {
                     case let .nfs(config):
                         appState.didConfigureNFSShare(
@@ -1535,8 +1595,8 @@ private struct OnboardingPageContent: View {
                 SubsonicSignInView(
                     deviceID: appState.accountsProviders.deviceID,
                     address: server.baseURL.absoluteString,
-                    onAuthenticated: { [profileID = appState.profilesModel.activeProfileID] session in
-                        guard appState.profilesModel.activeProfileID == profileID else { throw AppError.cancelled }
+                    onAuthenticated: { session in
+                        guard permitsSetup() else { throw AppError.cancelled }
                         guard appState.didAuthenticate(session) else { throw AppError.invalidResponse }
                     },
                     onCancel: { appState.cancelAuthentication() }
@@ -1546,12 +1606,21 @@ private struct OnboardingPageContent: View {
                     .font(.title2)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                AuthView(
-                    server: server,
-                    deviceID: appState.accountsProviders.deviceID,
-                    onAuthenticated: { session in appState.didAuthenticate(session) },
-                    onCancel: { appState.cancelAuthentication() }
-                )
+                let complete: (UserSession) throws -> Void = { session in
+                    guard permitsSetup() else { throw AppError.cancelled }
+                    guard appState.didAuthenticate(session) else { throw AppError.invalidResponse }
+                }
+                SavedServerSignInChoices(
+                    accounts: permitsSetup() && appState.verifiedOnboardingServer == server
+                        ? appState.accountsProviders.savedSignIns(for: server) : [],
+                    use: {
+                        guard permitsSetup() else { throw AppError.cancelled }
+                        try appState.useSavedSignIn($0, for: server)
+                    }
+                ) {
+                    AuthView(server: server, deviceID: appState.accountsProviders.deviceID,
+                             onAuthenticated: complete, onCancel: appState.cancelAuthentication)
+                }
             }
 
         case let .selectPlexUser(selection):

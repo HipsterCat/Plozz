@@ -42,10 +42,16 @@ Single and batch rating scores use native menu pickers with explicit accessible
 labels and values. Do not rely on the automatic tvOS picker style: it compresses
 all 101 scores into an unreadable segmented control.
 
-The household Sources page places Add Source before saved sources on TV and
-mobile. On TV, Add Source is also the workspace entry focus target and occupies
-its own connected card above saved sources, using the same grouped surfaces as Audio. IPTV source
-rows share the origin-only website-logo lookup and generic fallback across platforms.
+Settings → Sources lists the current viewer's connections before **Add Source**.
+Both Settings and the guide open the same account-ID-based editor. Libraries
+are the source's actual discovered libraries; changing guide visibility does
+not remove its movies or shows. Rename and removal affect only this profile,
+not the household sign-in or navigation shortcuts. Each saved IPTV playlist
+has its own row even when several share an origin. Website logos use the
+public origin only; playlist addresses stay in secure storage. Xtream sources
+also have a **Live stream format** menu. The choice applies to the next live
+channel this viewer opens from this account. If the server only offers one
+format, Plozz uses it. Ordinary playlists keep their supplied stream URLs.
 
 Mobile customization choice groups use the same Settings cards and content
 insets, including contained groups such as Hero content sources. TV row sizing
@@ -53,6 +59,11 @@ does not select a different mobile section style. Enabled switches keep the
 system green appearance instead of inheriting the page's monochrome navigation tint.
 
 The Settings screen and its detail pages. Profile-aware and integration-aware.
+
+In the Libraries picker, SMB roots on the same host and port share a header
+only for the same saved sign-in. Each named root controls its own profile
+membership. Mixed roots retain individual catalog choices; Browse Files stays
+inside the library. This grouping never changes connection or credential identity.
 
 On Apple TV, a newly opened Settings page should focus its first enabled
 content control, not the Back button. Back remains reachable with the remote.
@@ -293,8 +304,10 @@ and video pickers do not repeat it.
 Follow [Settings copy and placement](../../docs/swiftui-guidelines.md#settings-copy-and-placement)
 when choosing between a plain control, a group footer, and `SettingsDescribedControl`.
 The shared components own helper typography, spacing, and separators.
-Seerr appears in the active profile's category list, not Manage Plozz. It edits only
-that profile's connections; the existing Kids-profile restrictions still apply.
+Seerr appears with its monochrome logo in the active profile's category list
+on TV and mobile, not under Manage Plozz. It edits only that profile's
+connections; the existing Kids-profile restrictions still apply. The full-bleed
+mark is sized against the Language globe without changing the icon column.
 Downloads follows Libraries in the mobile profile card and uses that profile's
 existing download model. It remains hidden for Kids profiles and unavailable on tvOS.
 On mobile, the active profile's avatar and name form the first row of this same
@@ -355,6 +368,16 @@ PublicMetaDB results lead to the current profile's Connect, Retry, or **Use Publ
 Search never starts pairing or grants device-local consent. **2-way sync** stays in the selected tracker:
 its grant, eligible media shares, and supported categories depend on that connection.
 Individual histories, transfers, contributions, and list contents are not indexed.
+Source-specific results reveal an appropriate source in the current profile's
+Sources list without opening or selecting an account automatically. Included
+libraries prefers a source with discovered libraries; Live stream format points
+to a connected Xtream source, or Add Source when none is available.
+Format discovery runs only for that search request, outside view rendering, and
+is scoped to the authorized profile and current account credential revisions.
+Lookup failures show an error and Retry instead of claiming no source exists.
+Source editors anchor the identity, library choices, and format menu itself, not its
+unopened options. Connection, rename, removal, and retry actions retain their
+normal authorization and confirmation flow rather than becoming search actions.
 On mobile, custom quality keeps its normal modal editor: Cancel discards the draft, Apply
 updates only the selected network, and either action returns to the search.
 
@@ -640,8 +663,14 @@ The complete preview-and-controls group is one native tvOS focus section, so
 vertical navigation reaches the size controls even from the preview's side.
 Artwork shares the layout picker's backdrop: Showcase fades in from the right,
 while Home and detail previews use edge-to-edge artwork.
-Mobile Home keeps native sliders beside their labels and one stacked preview.
+On iPhone and iPad, the Hero preview stacks above the native size sliders.
+Its top and side insets match the space below the last slider, with concentric
+card and artwork corners. The wordmark, details, and actions share the center
+on compact screens and the leading edge on regular-width screens.
 No artwork lookup is needed for these fictional previews.
+
+On iPhone and iPad, **Rating sources & order** keeps the switches and native
+reorder handles inside one shared Settings card.
 
 Movie & show details theme music uses the shared `ThemeMusicVolumeControl` on TV and mobile:
 0–100%, with native touch sliders and the shared remote-adjustable Settings stepper.
@@ -674,8 +703,8 @@ column. The stack retains the narrower parent page and its focus on return.
 
 On tvOS, **Everyone → Top Shelf** reuses the native left/right `SettingsStepper`
 for Continue Watching and Recently Added counts (4 by default, 1–20 each).
-`TopShelfSettingsModel` owns one device-local preference shared across Plozz
-profiles, excluded from profile transfer and sync. Household settings require an
+`TopShelfSettingsModel` stores preferences in the current Apple TV user's
+standard defaults, shared by that user's Plozz profiles and excluded from profile transfer and sync. Household settings require an
 adult profile; changing these counts never broadens the shelf's content access.
 The page explains how top-row apps appear on the Apple TV Home Screen. The
 default-on **Show Top Shelf** switch clears published media when disabled and
@@ -1285,8 +1314,8 @@ watch history and planning-list behavior are documented in
   sections. This keeps variable-height groups stable while scrolling rather
   than repeatedly revising lazy height estimates as sections enter view.
   Kids-profile gates and profile/household storage ownership are unchanged.
-  `SettingsLibrarySourcesSummary` shares configured source grouping and profile
-  inclusion with TV. Mobile keeps the source icons/names on one horizontal line,
+  `SettingsLibrarySourcesSummary` counts the same personal source IDs as the
+  full list, including separate connections on one host. Mobile keeps the source icons/names on one horizontal line,
   showing up to three names when they fit and counting the rest in `+N more`.
   Narrow sidebars and larger text show fewer names; an oversized first name
   truncates beside a compact `+N` count rather than wrapping or hiding the count.
@@ -1557,7 +1586,9 @@ watch history and planning-list behavior are documented in
   player while watching.
 - **Send Diagnostics** on TV and mobile uses the existing crash-reporting consent.
   On mobile, the input gives the placeholder and draft the same inset. Successful
-  submission clears the draft; failure keeps it available for retry.
+  submission clears the draft on both platforms and keeps the field editable.
+  Starting a new message clears the confirmation without reopening the form.
+  Failure keeps the draft available for retry.
   The setting is labeled **Share Diagnostics** because it covers more than crashes.
   When sharing is off, the native **Enable Sharing** action opens the existing
   consent prompt; confirming only enables sharing, without submitting or clearing
@@ -1565,11 +1596,18 @@ watch history and planning-list behavior are documented in
   explain their limitation and cannot offer an opt-in action.
   Detailed automatic/manual data disclosures and the privacy policy are behind
   the native information button, which remains available while Send is disabled.
-  The main page retains only the message privacy reminder and actionable states.
-  Send uses native button/disabled styling and remains disabled until a nonblank
-  message is entered. The shared submission
-  path also rejects missing or whitespace-only messages before collecting or
-  submitting any diagnostics; automatic crash reports are unchanged.
+  Send stays disabled for an empty message or a pasted Plozz `key=value` export
+  without a description. The form prompts for a short description when the draft
+  is invalid; a few words alongside copied diagnostics are enough. The same check
+  runs before collecting or submitting diagnostics. Automatic crash reports are unchanged.
+  On Apple TV, selecting a Jellyfin episode card records the latest selection in
+  memory for the current profile and accounts. The manual attachment and **Report a
+  Problem** QR draft include the episode number, source of the list, server episode
+  count before filtering (unknown for a snapshot), library and upcoming card counts,
+  and whether the selected card was an upcoming placeholder. No media titles,
+  IDs, paths or server addresses are included. The QR text can be copied on a phone
+  without posting the issue. Reproduce, then report before selecting another card
+  or restarting the app.
   Each submission appears in Sentry's User Feedback inbox with the required message,
   linked to the diagnostic event in Issues and its `plozz-diagnostics.json`
   attachment. The playback section includes the last three independently
@@ -1840,9 +1878,10 @@ watch history and planning-list behavior are documented in
   values (`migrateLegacyIfNeeded` in `ProfileStore`).
 - **No tokens here.** Account & Trakt token management is delegated to
   `FeatureAuth.AccountStore` / `TraktService.TraktTokenStore`.
-- **Dual-provider.** Server/library management must work for both Plex
-  and Jellyfin accounts (Plex Home-user mapping is Plex-specific, but
-  the UI must clearly say so).
+- **Multi-source.** Account/library management must preserve all
+  [supported sources](../../.github/CONTRIBUTING.md#supported-sources) and their
+  capability differences. Plex Home-user mapping remains Plex-specific; the UI
+  must clearly say so.
 - **No persistence schema duplication.** Persistence lives in
   `CoreModels` / `FeatureAuth` / `TraktService`; this module only
   **edits** what they store.

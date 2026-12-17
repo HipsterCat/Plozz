@@ -328,7 +328,7 @@ struct HomeTab: View {
                 contentStore: homeContentStore,
                 identitySources: identitySources,
                 currentVisibility: { homeVisibility.visibility },
-                prepareVisibility: { await homeVisibility.prepareServerDefaults(accounts: accounts) },
+                prepareHomeVisibility: { await homeVisibility.prepareServerDefaults(accounts: accounts, homeLoad: $0) },
                 sectionDiagnostics: homeVisibility.sectionDiagnostics,
                 pendingWatchMutations: pendingWatchMutations,
                 recentlyAppliedRecency: appliedWatchRecency,
@@ -341,6 +341,7 @@ struct HomeTab: View {
                         logoLanguage: locale.identifier
                     )
                     await TopShelfPublisher.publish(
+                        for: runtime.scopeKey, publication: runtime.topShelf,
                         continueWatching: continueWatching,
                         latest: latest,
                         locale: locale,
