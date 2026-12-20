@@ -1,5 +1,14 @@
 # CoreUI
 
+`SharedRendering` owns the portable theme palette, gradient mesh, swatches,
+hero scrim and fade curves, landscape detail height, technical format badges,
+onboarding mark, profile lock and avatar copy,
+Home Live TV card layout, Continue Watching presentation
+preferences, media chrome, resume progress capsule, library collage composition
+title and crew facts (`MediaDetailFact`), and the `MediaRailLayout` /
+`DesktopMediaRailLayout` sizing rules. CoreUI keeps the public
+theme names, platform-specific gradient composition and dialog ownership.
+
 `SettingsAdjustmentFocusScope` optionally reports `onEditingEnded(cancelled:)`.
 Arrow release commits an adjustment; focus loss, disappearance, app deactivation
 and recognizer cancellation discard pending input. Swipes default to one step;
@@ -54,6 +63,10 @@ Home places its horizontal mute/profile group inside one native toolbar item,
 so toolbar item padding cannot change the shared action gap. Native vertical
 toolbar placement and iPad tab/sidebar integration stay with the system.
 
+`HomeEditCardSurfaces` shares one page-aligned texture of Home's artwork gradient
+across the editor. `homeEditCardSurface()` uses it for an opaque card, so text
+and artwork never show through the lifted row. Gradient Off uses the raised fill.
+
 `HomeRowPreviewView` renders the actual Home rail presentation, not a separately
 scaled card sample. TV uses `MediaRowView`; mobile Home and the preview share
 `PlozziOSHomeRailLayout`, `PlozziOSMediaSection` and `PlozziOSMediaRailScroll`.
@@ -103,6 +116,10 @@ cache that every feature module reuses on tvOS and iOS/iPadOS — guarded behind
 Mobile Settings roots and detail pages share `MobileSettingsMetrics`: 16-point
 page/row insets, 28-point section gaps, 52-point minimum rows and 26-point
 continuous group corners. Rows grow with their content and Dynamic Type.
+`SettingsSectionGroup` measures the first and last text baselines at the actual
+row width. Wrapped text gets 12 points above and below, including error and
+status messages. Do not add local vertical padding to text rows. Shared controls
+mark their built-in clearance, and rows with explicit insets keep those insets.
 Each updating library in the Settings scan card gets the normal row padding above
 its name and below its counts; the bar keeps the group's full content width.
 [Settings copy and placement](../../docs/swiftui-guidelines.md#settings-copy-and-placement)
@@ -264,9 +281,13 @@ left or right edge. Text-only task actions may remain horizontal; use the native
 rather than moving the exit action to a different axis. Validate with
 the iOS 27.1 SDK or later, not merely a Duo runtime running an older-SDK build.
 Mobile settings actions inside `SettingsSectionGroup` use `settingsActionRow()`.
-It puts the group's 16-point horizontal and 10-point vertical insets inside the
-button's hit area, with a 52-point minimum height. A container value tells
+It puts the group's 16-point horizontal insets inside the button's hit area.
+Single-line actions use 10 points above and below; wrapped titles and rows
+with subtitles use 16. Both keep a 52-point minimum height. A container value tells
 the group not to add those insets twice. Keep `SettingsDisclosureLabel` padding-free.
+
+`PlozziOSSearchField` shares Search's capsule, focus, contrast fallback and
+clear button with the mobile Home pickers. The host owns placement and cancellation.
 
 Use `.settingsMenuPicker()` for a plain mobile Settings `Picker` and
 `SettingsControlMenu` for a custom value or a menu with additional actions.
@@ -490,6 +511,8 @@ does not advance in inactive scenes, and fires immediately with Reduce Motion.
 The shell may retain the launch presentation for that intro without delaying
 startup work. Longer loading keeps the existing eight-second expression loop.
 
+`SharedRendering` owns the poster loading surface, missing-art placeholder,
+reveal duration, and width-based placeholder counts used by TV, mobile and Mac.
 Loading placeholders share `shimmering()`. Its static gradient band is rasterized
 before the animated translation, avoiding repeated gradient work without
 rasterizing the placeholder content or changing the sweep, masking, or intensity.
@@ -511,6 +534,12 @@ cost from loaded cards and network/provider work.
 Loading jokes wait 11 seconds before appearing by default, then retain their
 5.5-second cadence. `LoadingMessagesView` and the model share the sequencer's
 default delay; individual callers can still supply an explicit grace period.
+
+`SharedRendering` owns the portable Continue Watching artwork geometry,
+reflections, logo contrast, caption formatting, scrim, playback pill and
+download badge. CoreUI keeps UIKit image preparation and the metrics-driven
+`ResumeChipOverlay`; native macOS uses the same rendering primitives in Home,
+the player and Settings previews.
 
 Continue Watching's profile-scoped Playback details choice applies to Artwork + logo,
 Thumbnail, and Poster, on Home and library rows.
@@ -1071,6 +1100,8 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
   confirmed. After PIN entry the keypad stays in place until Home appears.
   Only selections that never presented a PIN use the centered avatar.
   The portrait stack and landscape columns scroll at constrained heights.
+  The picker's native toolbar Close button stays above the scrolling PIN pad and returns
+  to the profile picker without completing the switch.
   The mobile PIN row groups the avatar, name and vertically centered lock.
   The submission indicator reserves space outside that group, so it neither
   separates the avatar from the name nor shifts the keypad when it appears.
@@ -1191,7 +1222,7 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
   continuous synopsis, including blurred captions. Provider metadata and
   expanded synopsis formatting remain unchanged; protected prose stays absent
   from presentation accessibility and debug output.
-- **QR images** — `QRCodeView` renders on a worker actor, including Core Image
+- **QR images** — `QRCodeView` from `SharedRendering` renders on a worker actor, including Core Image
   initialization. Settings, account authorization and device pairing share it.
   Payload/correction/mask changes replace the request; cancelled work cannot
   publish an old code. Theme tint is applied to a transparent mask without
@@ -1457,9 +1488,10 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
   with the existing spoiler-safe title inside the slot if captions are hidden. Loaded art remains
   label-free, visible captions are not duplicated, and loading/failure never
   changes card height. Spoiler blur applies to images, not fallback names.
-  The mobile series episode rail and Episode Info use `EpisodeArtworkSource`.
+  Episode cards, Episode Info and Up Next use `EpisodeArtworkSource`.
   Blur obscures an unstarted episode's still; Placeholder Art selects only show
-  artwork or a neutral placeholder, even after the real still was cached.
+  artwork or a neutral placeholder. Both the initial candidates and asynchronous
+  fallback reject resized copies of the episode still, even if already cached.
   In-progress episodes keep their still, but their title and synopsis remain
   protected until watched. Hiding ratings is a separate profile preference.
 - **Content state** — `ContentStateView` renders the `LoadState`
@@ -1484,6 +1516,8 @@ Density, Dynamic Type, and the minimum height follow the same shared metric.
 - **Cast & metadata cards** — `CastRowView` and friends, used by Home /
   detail. Family guidance uses the Common Sense circle/check artwork, with a
   palette-selected light/dark variant shared by the inline age and guidance panel.
+  SharedRendering owns the mark, reader state, pages and review content for
+  TV, mobile and Mac; each platform keeps its native navigation and reading controls.
   The inline mark retains its original 32 points on TV and 24 Dynamic Type-scaled
   points on mobile. TV uses a 1-point optical overlap of the transparent insets,
   keeping the visible mark close to its age; mobile retains its

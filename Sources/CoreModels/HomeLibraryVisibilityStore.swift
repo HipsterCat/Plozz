@@ -66,6 +66,14 @@ public final class HomeLibraryVisibilityModel {
     public private(set) var serverMatchFailures: [String: AppError] = [:]
     public private(set) var rowDefaultsRevision = UUID()
 
+    public var rowPreset: HomeRowCustomization.Defaults {
+        switch visibility.rowCustomization?.defaults {
+        case .matchServer: .matchServer
+        case .combined: .combined
+        default: .custom
+        }
+    }
+
     private let store: HomeLibraryVisibilityStoring
     @ObservationIgnored private var cachedServerDefaults: CachedHomeRowDefaults?
     @ObservationIgnored private var lastServerCheck: Date?
@@ -80,6 +88,12 @@ public final class HomeLibraryVisibilityModel {
         self.cachedServerDefaults = store.loadServerDefaults()
     }
 
+    package func prepareRowDay(now: Date = .now) {
+        var updated = visibility
+        updated.prepareRowDay(HomeRowDay(now))
+        if updated != visibility { visibility = updated }
+    }
+
     /// Called only by a real Home refresh or the open arranger, never a timer.
     ///
     /// When `refreshCachedInBackground` is `true` and a persisted server layout
@@ -91,10 +105,14 @@ public final class HomeLibraryVisibilityModel {
         accounts: [ResolvedAccount],
         now: Date = Date(),
         homeLoad: HomeLoadLibraryInventory? = nil,
+        isCurrent: @escaping @MainActor () -> Bool = { true },
         refreshCachedInBackground: Bool = false,
         onBackgroundUpdate: (@MainActor () -> Void)? = nil
     ) async {
-        guard visibility.rowCustomization?.defaults == .matchServer else { return }
+        guard !Task.isCancelled, isCurrent() else { return }
+        // Settings discovery must not roll over a Home already being browsed.
+        if homeLoad != nil { prepareRowDay(now: now) }
+        guard rowPreset == .matchServer else { return }
         let sources = accounts.sorted { $0.account.id < $1.account.id }
         let scope = ["server-home-v2"] + sources.flatMap {
             [$0.account.id, $0.account.server.provider.rawValue,
@@ -149,7 +167,8 @@ public final class HomeLibraryVisibilityModel {
         }
         let requestID = serverRequestID
         let finish = { @MainActor [weak self] (results: [String: Result<ServerHomeLayout?, AppError>]) -> Bool in
-            self?.finishServerDefaultsRequest(
+            guard isCurrent() else { return false }
+            return self?.finishServerDefaultsRequest(
                 results: results,
                 representatives: representatives,
                 scope: scope,
@@ -303,6 +322,18 @@ public final class HomeLibraryVisibilityModel {
         updated.setHomeRowName(name, for: id)
         guard updated != visibility else { return }
         visibility = updated
+        store.save(visibility)
+    }
+
+    public func setShufflesRowsDaily(_ enabled: Bool) {
+        guard visibility.shufflesRowsDaily != enabled else { return }
+        visibility.shufflesRowsDaily = enabled
+        store.save(visibility)
+    }
+
+    public func setRowPinned(_ id: HomeRowID, pinned: Bool) {
+        guard visibility.isRowPinned(id) != pinned else { return }
+        visibility.setRowPinned(id, pinned: pinned)
         store.save(visibility)
     }
 

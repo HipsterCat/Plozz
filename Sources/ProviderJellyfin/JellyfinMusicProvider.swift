@@ -48,6 +48,58 @@ extension JellyfinProvider: MusicProvider {
 
     // MARK: Paged browse
 
+    public func searchMusic(_ term: String, in libraryID: String, kind: MusicItemKind, page: PageRequest) async throws -> MusicPage {
+        guard !libraryID.isEmpty, !term.isEmpty, page.startIndex >= 0, page.limit > 0 else { throw AppError.invalidResponse }
+        let start = page.startIndex
+        let type: String
+        switch kind {
+        case .artist:
+            let response = try await client.artists(userID: session.userID, parentID: libraryID,
+                                                    startIndex: start, limit: page.limit, searchTerm: term)
+            return MusicPage(artists: response.Items.map(mapArtist), startIndex: start,
+                             totalCount: response.TotalRecordCount ?? (start + response.Items.count))
+        case .album: type = "MusicAlbum"
+        case .track: type = "Audio"
+        case .playlist: type = "Playlist"
+        case .genre: throw AppError.notFound
+        }
+        let response = try await client.musicItems(userID: session.userID, parentID: kind == .playlist ? nil : libraryID,
+                                                   includeItemTypes: [type], recursive: true, startIndex: start, limit: page.limit,
+                                                   sortBy: "SortName", sortOrder: "Ascending", searchTerm: term)
+        let items = response.Items
+        guard items.allSatisfy({ $0.Type == type }) else { throw AppError.invalidResponse }
+        let total = response.TotalRecordCount ?? (start + items.count)
+        switch kind {
+        case .album: return MusicPage(albums: items.map(mapAlbum), startIndex: start, totalCount: total)
+        case .track: return MusicPage(tracks: items.map(mapTrack), startIndex: start, totalCount: total)
+        case .playlist: return MusicPage(playlists: items.map(mapPlaylist), startIndex: start, totalCount: total)
+        default: throw AppError.invalidResponse
+        }
+    }
+
+    // An artist can span multiple libraries. Keep ParentId on every page.
+    public func tracks(by artistID: String, in libraryID: String) async throws -> [MusicTrack] {
+        guard !artistID.isEmpty, !libraryID.isEmpty else { throw AppError.accessRestricted }
+        var songs: [MusicTrack] = []
+        var seen = Set<String>()
+        while true {
+            try Task.checkCancellation()
+            let page = try await client.musicItems(userID: session.userID, parentID: libraryID,
+                                                   includeItemTypes: ["Audio"], recursive: true,
+                                                   startIndex: songs.count, limit: 500,
+                                                   sortBy: "Album,ParentIndexNumber,IndexNumber,SortName",
+                                                   sortOrder: "Ascending", artistID: artistID)
+            for item in page.Items {
+                guard item.Type == "Audio", seen.insert(item.Id).inserted else { throw AppError.invalidResponse }
+                songs.append(mapTrack(item))
+            }
+            if let total = page.TotalRecordCount {
+                if songs.count >= total { return songs }
+            } else if page.Items.count < 500 { return songs }
+            guard !page.Items.isEmpty else { throw AppError.invalidResponse }
+        }
+    }
+
     public func musicItems(in containerID: String, kind: MusicItemKind, page: PageRequest) async throws -> MusicPage {
         let sortOrder = JellyfinClient.sortOrder(for: page.sort.direction)
         let parent = containerID.isEmpty ? nil : containerID
@@ -163,8 +215,8 @@ extension JellyfinProvider: MusicProvider {
     private func recentlyPlayed(limit: Int, parentIDs: [String]?) async throws -> [MusicAlbum] {
         guard limit > 0 else { return [] }
 
-        func query(parentID: String?) async -> [MusicAlbum] {
-            let response = try? await client.musicItems(
+        func query(parentID: String?) async throws -> [MusicAlbum] {
+            let response = try await client.musicItems(
                 userID: session.userID,
                 parentID: parentID,
                 includeItemTypes: ["MusicAlbum"],
@@ -175,18 +227,15 @@ extension JellyfinProvider: MusicProvider {
                 sortOrder: "Descending",
                 filters: ["IsPlayed"]
             )
-            return (response?.Items ?? []).map(mapAlbum(_:))
+            return response.Items.map(mapAlbum(_:))
         }
 
         // Unscoped: one recursive query across every library. Scoped: query each
         // visible view, then merge-sort by real recency across them.
         guard let parentIDs, !parentIDs.isEmpty else {
-            return await query(parentID: nil)
+            return try await query(parentID: nil)
         }
-        var albums: [MusicAlbum] = []
-        for parentID in parentIDs {
-            albums += await query(parentID: parentID)
-        }
+        let albums = try await musicHistory(in: parentIDs) { try await query(parentID: $0) }
         return Array(
             albums
                 .sorted { ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast) }
@@ -205,8 +254,8 @@ extension JellyfinProvider: MusicProvider {
     private func recentlyPlayedTracks(limit: Int, parentIDs: [String]?) async throws -> [MusicTrack] {
         guard limit > 0 else { return [] }
 
-        func query(parentID: String?) async -> [MusicTrack] {
-            let response = try? await client.musicItems(
+        func query(parentID: String?) async throws -> [MusicTrack] {
+            let response = try await client.musicItems(
                 userID: session.userID,
                 parentID: parentID,
                 includeItemTypes: ["Audio"],
@@ -217,16 +266,13 @@ extension JellyfinProvider: MusicProvider {
                 sortOrder: "Descending",
                 filters: ["IsPlayed"]
             )
-            return (response?.Items ?? []).map(mapTrack(_:))
+            return response.Items.map(mapTrack(_:))
         }
 
         guard let parentIDs, !parentIDs.isEmpty else {
-            return await query(parentID: nil)
+            return try await query(parentID: nil)
         }
-        var tracks: [MusicTrack] = []
-        for parentID in parentIDs {
-            tracks += await query(parentID: parentID)
-        }
+        let tracks = try await musicHistory(in: parentIDs) { try await query(parentID: $0) }
         return Array(
             tracks
                 .sorted { ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast) }
@@ -251,7 +297,7 @@ extension JellyfinProvider: MusicProvider {
         // with a `DatePlayed`; some Jellyfin versions don't stamp playlists when
         // their member tracks play, in which case this returns empty (handled
         // upstream — the rail simply omits playlists).
-        let response = try? await client.musicItems(
+        let response = try await client.musicItems(
             userID: session.userID,
             parentID: nil,
             includeItemTypes: ["Playlist"],
@@ -263,7 +309,7 @@ extension JellyfinProvider: MusicProvider {
             filters: ["IsPlayed"]
         )
         return Array(
-            (response?.Items ?? [])
+            response.Items
                 .map(mapPlaylist(_:))
                 .filter { $0.lastPlayedAt != nil }
                 .sorted { ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast) }

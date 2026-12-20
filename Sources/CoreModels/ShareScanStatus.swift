@@ -118,7 +118,7 @@ public struct ShareScanState: Sendable, Equatable, Identifiable {
     /// real `LocalizedStringResource`s, so they can be translated and the counts
     /// can carry plural catalog variations — see `ServerDetailView.busyStatusText`,
     /// `ShareScanStatusRow`, and `PlozziOSSettingsView`'s share section (all via
-    /// the shared `CoreUI.scanProgressDetailText(_:)`).
+    /// the shared `PlozzCoreUI.scanProgressDetailText(_:)`).
     public var progressDetail: ScanProgressDetail? {
         switch reportedPass {
         case .scanning:
@@ -173,7 +173,7 @@ public struct ShareScanState: Sendable, Equatable, Identifiable {
 
 /// Facts behind `ShareScanState.progressDetail` — no copy words, so this stays a
 /// plain CoreModels type. The view composes the actual sentence (see
-/// `CoreUI.scanProgressDetailText(_:)`), since the "folders"/"items"/"of"
+/// `PlozzCoreUI.scanProgressDetailText(_:)`), since the "folders"/"items"/"of"
 /// wording needs to be real, pluralizable `LocalizedStringResource`s.
 public enum ScanProgressDetail: Equatable, Sendable {
     case foldersAndItems(folders: Int, items: Int)

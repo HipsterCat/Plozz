@@ -33,6 +33,7 @@ import TraktService
 import SeerService
 import SimklService
 import WetrakrService
+import MDBListService
 import PublicMetaDBService
 import LastFmService
 import AniListService
@@ -374,11 +375,13 @@ public final class AppState {
     /// Trakt sync: owns the connection lifecycle for Settings and exposes the
     /// scrobbler the player uses to sync watches to the user's Trakt history.
     /// A no-op when no Trakt client credentials are configured.
+    let trackers: TrackerServices
     public let traktService: TraktService
 
     /// Simkl sync: device-code OAuth + history scrobble. Mirrors Trakt's pattern.
     public let simklService: SimklService
     public let wetrakrService: WetrakrService
+    public let mdbListService: MDBListService
     public let publicMetaDBService: PublicMetaDBService
 
     /// Seerr (Overseerr / Jellyseerr) discovery: backs the Home hero's featured
@@ -440,6 +443,7 @@ public final class AppState {
             enqueueWatchMutation: { [unowned self] mutation in
                 self.enqueueWatchMutation(mutation)
             },
+            trackerHistoryEdit: { [unowned self] in self.mdbListService.historyEdit(item: $0, watched: $1, at: $2) },
             universalWatchlistEnabled: { [unowned self] in
                 self.runtimeFeatureFlags.isEnabled(.universalWatchlist)
             },
@@ -566,21 +570,6 @@ public final class AppState {
         let trackerNamespace = profile.settingsNamespace(
             isDefault: profilesModel.isDefault(profile)
         )
-        let boundTraktScrobbler = TraktServiceFactory.make(
-            namespace: trackerNamespace
-        ).scrobbler
-        let boundSimklScrobbler = SimklServiceFactory.make(
-            namespace: trackerNamespace
-        ).scrobbler
-        let boundWetrakrScrobbler = WetrakrServiceFactory.make(
-            namespace: trackerNamespace
-        ).playbackScrobbler()
-        let boundAniListScrobbler = AniListServiceFactory.make(
-            namespace: trackerNamespace
-        ).scrobbler
-        let boundMALScrobbler = MALServiceFactory.make(
-            namespace: trackerNamespace
-        ).scrobbler
         let store: any WatchMutationStoring
         if let durableLocalStateStore {
             do {
@@ -603,6 +592,8 @@ public final class AppState {
             store = InMemoryWatchMutationStore()
         }
         let applier = AppShellWatchMutationApplier(
+            trackers: VideoTrackerDelivery(namespace: trackerNamespace), services: trackers,
+            index: identityIndex.identitySnapshotStore,
             isActive: { [weak self] in
                 await MainActor.run {
                     self?.profilesModel.activeProfileID == profileID
@@ -626,48 +617,6 @@ public final class AppState {
                     )
                 }
             },
-            applyTrakt: { intent in
-                try await boundTraktScrobbler.scrobbleResult(
-                    item: intent.makeScrobbleItem(),
-                    progress: intent.progress,
-                    event: intent.playbackEvent
-                )
-            },
-            applySimkl: { intent in
-                try await boundSimklScrobbler.scrobbleResult(
-                    item: intent.makeScrobbleItem(),
-                    progress: intent.progress,
-                    event: .stop
-                )
-            },
-            applyAniList: { intent in
-                try await boundAniListScrobbler.scrobbleResult(
-                    item: intent.makeScrobbleItem(),
-                    progress: intent.progress,
-                    event: .stop
-                )
-            },
-            applyMAL: { intent in
-                try await boundMALScrobbler.scrobbleResult(
-                    item: intent.makeScrobbleItem(),
-                    progress: intent.progress,
-                    event: .stop
-                )
-            },
-            trackerPlaybackAdmissions: {
-                TrackerPlaybackAdmissions.capture(trakt: boundTraktScrobbler, simkl: boundSimklScrobbler,
-                    wetrakr: boundWetrakrScrobbler, anilist: boundAniListScrobbler, mal: boundMALScrobbler)
-            },
-            wetrakrAccountIdentity: { boundWetrakrScrobbler.accountIdentity },
-            applyWetrakr: { intent, capturedAt, key, identity in
-                try await boundWetrakrScrobbler.recordWatch(
-                    item: intent.makeScrobbleItem(), capturedAt: capturedAt,
-                    idempotencyKey: key, expectedAccountIdentity: identity
-                )
-            },
-            applyTrackerPlayback: { [publicMetaDBService] delivery in
-                try await publicMetaDBService.reportPlayback(delivery)
-            },
             allAccountIDs: { [weak self] in
                 // The set the identity index actually warms and that Home/Search
                 // fan out over — `homeAccounts` (the active accounts, with the
@@ -688,21 +637,6 @@ public final class AppState {
                     }
                     return self.accountsProviders.homeAccounts.map(\.account.id)
                 }
-            },
-            indexedSeriesSources: { [identitySnapshotStore = identityIndex.identitySnapshotStore] originSeries in
-                identitySnapshotStore.current.sources(for: originSeries).filter { $0.kind == .series }
-            },
-            indexedSources: { [identitySnapshotStore = identityIndex.identitySnapshotStore] identities, kind, anchorTitle, anchorYear, rejectedSourceIDs in
-                identitySnapshotStore.current.sources(
-                    forIdentities: identities,
-                    kind: kind,
-                    anchorTitle: anchorTitle,
-                    anchorYear: anchorYear,
-                    rejectedSourceIDs: rejectedSourceIDs
-                )
-            },
-            indexedAccountIDs: { [identitySnapshotStore = identityIndex.identitySnapshotStore] in
-                identitySnapshotStore.current.indexedAccountIDs
             }
         )
         return WatchStateReconciler(
@@ -751,6 +685,14 @@ public final class AppState {
         Task { await reconciler.drain() }
     }
 
+    func makeMDBListHistoryImport() -> TrackerHistoryImportSession {
+        makeTrackerHistoryImport(mdbListService)
+    }
+
+    func makeMDBListHistoryTransfer() -> TrackerHistoryImportSession {
+        makeTrackerHistoryImport(mdbListService, purpose: .transfer)
+    }
+
     func makeWetrakrHistoryImport() -> TrackerHistoryImportSession {
         makeTrackerHistoryImport(wetrakrService)
     }
@@ -775,9 +717,11 @@ public final class AppState {
         makeTrackerHistoryImport(malService)
     }
 
-    private func makeTrackerHistoryImport(_ tracker: any TrackerHistoryReading) -> TrackerHistoryImportSession {
+    private func makeTrackerHistoryImport(
+        _ tracker: any TrackerHistoryReading, purpose: TrackerHistoryImportSession.Purpose = .enrollment
+    ) -> TrackerHistoryImportSession {
         return accountsProviders.makeTrackerHistoryImportSession(
-            tracker: tracker, reconciler: watchReconciler, syncStore: durableLocalStateStore,
+            tracker: tracker, purpose: purpose, reconciler: watchReconciler, syncStore: durableLocalStateStore,
             index: { [identityIndex] in identityIndex.identitySnapshotStore.current },
             isPlexIdentityResolved: { [weak self] in self?.plexHomeUsers.hasResolvedWatchMutationIdentity(forAccountID: $0) ?? false },
             isAuthorized: { [weak self] in
@@ -790,24 +734,15 @@ public final class AppState {
     func synchronizeTrackerHistoryOnForeground() async {
         guard accountsProviders.trackerHistorySyncIsForeground,
               trackersAreScopedToActiveProfile, isActiveProfileAuthorized else { return }
-        let scope = accountsProviders.watchMutationServerScope
-        for tracker in historySyncReaders {
-            guard !Task.isCancelled, accountsProviders.trackerHistorySyncIsForeground,
-                  trackersAreScopedToActiveProfile, isActiveProfileAuthorized,
-                  accountsProviders.watchMutationServerScope == scope else { return }
-            guard tracker.historySyncIdentity?.allowsForegroundChecks == true else { continue }
-            let session = makeTrackerHistoryImport(tracker)
-            defer { session.cancel() }
-            guard let grant = session.ongoingSync?.grant,
-                  Set(grant.scope.accounts.map(\.accountID)).isSubset(
-                    of: identityIndex.identitySnapshotStore.current.indexedAccountIDs
-                  ) else { continue }
-            await session.ongoingSync?.synchronize(manual: false)
-        }
+        await accountsProviders.checkTrackerHistory(
+            readers: historySyncReaders, index: identityIndex.identitySnapshotStore,
+            isAuthorized: { trackersAreScopedToActiveProfile && isActiveProfileAuthorized },
+            makeSession: { makeTrackerHistoryImport($0) }
+        )
     }
 
     private var historySyncReaders: [any TrackerHistorySyncReading] {
-        [publicMetaDBService, traktService, wetrakrService, simklService, anilistService, malService]
+        trackers.historyReaders
     }
 
     func setWatchRetryActive(_ active: Bool) {
@@ -872,7 +807,7 @@ public final class AppState {
         let serverAuthorization = accountsProviders.liveTVAuthorizationID
         let serverScope = accountsProviders.watchMutationServerScope
         let initialSnapshot = identityIndex.identitySnapshotStore.current
-        let trackerConnectionID = publicMetaDBService.playbackConnectionID
+        let trackerTargets = trackers.playbackTargets(namespace: namespace)
         let isCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.profilesModel.activeProfileID == profileID
@@ -919,12 +854,9 @@ public final class AppState {
                 return snapshot.sourceRefs(for: item)
             },
             trackerPlayback: { sample in
-                guard let trackerConnectionID else { return }
+                guard !trackerTargets.isEmpty else { return }
                 Task {
-                    if await reconciler.enqueueTrackerPlayback(TrackerPlaybackDelivery(
-                        sample: sample, trackerID: "publicmetadb",
-                        connectionID: trackerConnectionID, serverScope: serverScope
-                    )) { await reconciler.drain() }
+                    if await trackerTargets.enqueue(sample, scope: serverScope, on: reconciler) { await reconciler.drain() }
                 }
             },
             endWithoutProgress: { accountID, itemID in
@@ -1220,18 +1152,9 @@ public final class AppState {
             return outcome
         }
 
-        // 3. Apply each transferred profile's explicit server membership (filter to
-        // accounts present in the transfer; don't clobber a configured receiver's
-        // own default-profile choice).
-        let receivedAccountIDs = Set(received.config.accounts.map(\.id))
-        for (pid, ids) in received.config.profileMemberships {
-            guard profilesModel.profiles.contains(where: { $0.id == pid }) else { continue }
-            if pid == ProfileStore.defaultProfileID, receiverWasConfigured { continue }
-            let usable = ids.filter { receivedAccountIDs.contains($0) }
-            profilesModel.setActiveAccountIDs(usable, for: pid)
-        }
+        profilesModel.applySetupMemberships(from: received.config, receiverWasConfigured: receiverWasConfigured)
 
-        // 4. Complete first-run and enter the app.
+        // Complete first-run and enter the app.
         profilesModel.markFirstRunProfileSetupComplete()
         accountsProviders.refreshActiveAccountSelection()
         rebuildSettingsModels()
@@ -1339,6 +1262,7 @@ public final class AppState {
         traktService: TraktService? = nil,
         simklService: SimklService? = nil,
         wetrakrService: WetrakrService? = nil,
+        mdbListService: MDBListService? = nil,
         seerService: SeerService? = nil,
         anilistService: AniListService? = nil,
         malService: MALService? = nil,
@@ -1450,55 +1374,12 @@ public final class AppState {
             },
             isConfigured: { !syncAccounts.accounts.isEmpty },
             configProvider: {
-                let memberships = try syncProfiles.confirmedAccountMemberships()
-                return .init(
-                    accounts: syncAccounts.accounts,
-                    profiles: syncProfiles.profiles,
-                    profileSettings: syncProfiles.profiles.map { p in
-                        ProfileSettingsSnapshot(
-                            profileID: p.id,
-                            entries: ProfileSettingsTransfer.capture(
-                                namespace: p.settingsNamespace(isDefault: syncProfiles.isDefault(p))
-                            )
-                        )
-                    },
-                    // Carry each profile's EXPLICIT server-membership choice (absent
-                    // when a profile never chose — preserves the tri-state).
-                    profileMemberships: memberships
-                )
+                try .household(accounts: syncAccounts.accounts, profiles: syncProfiles)
             },
             secretsProvider: {
-                var accts: [AccountSecret] = []
-                var shares: [ShareSecret] = []
-                for account in syncAccounts.accounts {
-                    guard account.server.provider.permitsCredentialTransfer else { continue }
-                    if account.server.provider == .mediaShare {
-                        if let envelope = try? syncStore.mediaShareCredential(for: account.id) {
-                            if case .generatedKey = envelope.authentication {
-                                // SSH key is device-local (Keychain) and never
-                                // travels; don't advertise a share that couldn't
-                                // authenticate on the other device.
-                                PlozzLog.auth.info("Sync setup: skipping generated-key SFTP share \(account.id) — key is device-local")
-                            } else if let encoded = try? MediaShareCredentialCodec.encode(envelope) {
-                                shares.append(ShareSecret(accountID: account.id, credentialEnvelope: encoded))
-                            }
-                        }
-                        continue
-                    }
-                    guard let token = syncStore.token(for: account.id) else { continue }
-                    accts.append(AccountSecret(
-                        accountID: account.id,
-                        provider: account.server.provider,
-                        token: token,
-                        deviceID: account.deviceID,
-                        trustedOrigin: LocalAuthorization.origin(of: account.server.baseURL)
-                    ))
-                }
-                return SyncSecretsBundle(
-                    accounts: accts,
-                    shares: shares,
-                    seerrProfiles: Self.currentSeerrProfiles()
-                )
+                var bundle = SyncSecretsBundle.portable(accounts: syncAccounts.accounts, store: syncStore)
+                bundle.seerrProfiles = Self.currentSeerrProfiles()
+                return bundle
             }
         )
 
@@ -1532,11 +1413,16 @@ public final class AppState {
         // Seed Trakt with the active profile's namespace so its scrobbler and the
         // Settings connection model read that profile's own Trakt tokens.
         TraktSharedRefreshBootstrap.install()
-        self.traktService = traktService ?? TraktServiceFactory.make(namespace: ns)
-        // Seed other trackers with the same profile namespace.
-        self.simklService = simklService ?? SimklServiceFactory.make(namespace: ns)
-        self.wetrakrService = wetrakrService ?? WetrakrServiceFactory.make(namespace: ns)
-        self.publicMetaDBService = PublicMetaDBService(namespace: ns)
+        let musicTracker = lastfmService ?? LastFmServiceFactory.make(namespace: ns)
+        let trackers = TrackerServices(namespace: ns, music: true, trakt: traktService, simkl: simklService,
+                                       wetrakr: wetrakrService, mdbList: mdbListService,
+                                       anilist: anilistService, mal: malService, lastfm: musicTracker)
+        self.trackers = trackers
+        self.traktService = trackers.trakt
+        self.simklService = trackers.simkl
+        self.wetrakrService = trackers.wetrakr
+        self.mdbListService = trackers.mdbList
+        self.publicMetaDBService = trackers.publicMetaDB
         self.ratingsProvider = ratingsProvider ?? RatingsServiceFactory.make()
         // Seerr uses ONE shared household connection (user-independent Keychain);
         // profiles differ only by which Seerr user they request as (per request).
@@ -1555,11 +1441,11 @@ public final class AppState {
             profiles: resolvedProfilesModel.profilesForSync,
             current: { [resolvedProfilesModel] in resolvedProfilesModel.activeProfile }
         )
-        self.anilistService = anilistService ?? AniListServiceFactory.make(namespace: ns)
-        self.malService = malService ?? MALServiceFactory.make(namespace: ns)
+        self.anilistService = trackers.anilist
+        self.malService = trackers.mal
         // Last.fm is user-scoped like the trackers; seed it with the active
         // profile's namespace so each profile links its own Last.fm account.
-        self.lastfmService = lastfmService ?? LastFmServiceFactory.make(namespace: ns)
+        self.lastfmService = musicTracker
 
         // Fan the Last.fm scrobbler into the audio controller's reporting seam.
         // The scrobbler is a stable handle (never rebuilt on profile switch — only
@@ -1825,6 +1711,29 @@ public final class AppState {
                 await self.trackerWatchlistConnectionChanged(destination: destination)
             }
         }
+        self.mdbListService.trackingViewerScope = { [weak self] in self?.accountsProviders.watchMutationServerScope }
+        self.mdbListService.permitsTracking = { [weak self] in
+            guard let self else { return false }
+            return self.trackersAreScopedToActiveProfile && self.isActiveProfileAuthorized
+                && !self.profilesModel.activeProfile.isKids && self.profilesModel.activeNamespace == self.mdbListService.namespace
+        }
+        self.mdbListService.onConnectionChanged = { [weak self] in
+            Task { await self?.trackerWatchlistRegistrationChanged() }
+        }
+        self.mdbListService.makeHistoryExport = { [weak self] in
+            guard let self, let store = self.durableLocalStateStore else { throw TrackerHistorySyncError.unavailable }
+            let source = self.accountsProviders.makeTrackerHistoryExportSource(
+                reconciler: self.watchReconciler,
+                isPlexIdentityResolved: { [weak self] in self?.plexHomeUsers.hasResolvedWatchMutationIdentity(forAccountID: $0) ?? false },
+                isAuthorized: self.mdbListService.permitsTracking
+            )
+            return try self.mdbListService.makeHistoryExportSession(source: source, store: store)
+        }
+        self.mdbListService.resolveTrackingEpisode = { [weak self] series, season, episode in
+            try await self?.publicMetaDBService.resolveEpisodeIdentity?(
+                .init(tmdbID: series, mediaType: .tv, season: season, episode: episode)
+            )
+        }
         self.publicMetaDBService.resolveEpisodeIdentity = { [weak self] content in
             guard let self else { throw CancellationError() }
             let scope = self.accountsProviders.liveTVAuthorizationID
@@ -1939,6 +1848,9 @@ public final class AppState {
               )?.bindingServerScope(accountsProviders.watchMutationServerScope) else { return }
         mutation.id = result.id
         mutation.capturedAt = result.reportedAt
+        if mutation.played == true {
+            mutation.trackerEdit = mdbListService.historyEdit(item: result.item, watched: true, at: result.reportedAt)
+        }
         let identity = externalPlaybackContext().identity
         guard try await result.enqueue(mutation, using: watchReconciler),
               externalPlaybackContext().identity == identity else { return }
@@ -3263,16 +3175,12 @@ public final class AppState {
     /// await this before preparing the watchlist.
     /// The namespace every tracker is currently pointed at, once scoped.
     /// `.some(nil)` is a real value — the default profile uses a `nil` namespace.
-    @ObservationIgnored private var trackerScopedNamespace: String??
+    private let trackerScope = TrackerViewerScope()
 
     /// The profile AND Plex identity the index was last flushed for. See
     /// `updateTraktForActiveProfile()` — re-scoping to the SAME viewer must not
     /// throw the library index away, but switching Plex user must.
     @ObservationIgnored private var indexScopeKey: String?
-
-    /// The Plex identity the trackers were last scoped for, so switching
-    /// "watching as" re-scopes even though the profile hasn't changed.
-    @ObservationIgnored private var trackerScopedIdentityGeneration: Int?
 
     /// See `UniversalWatchlistHost.ensureTrackersScopedToActiveProfile()`.
     public var trackersAreScopedToActiveProfile: Bool {
@@ -3282,9 +3190,9 @@ public final class AppState {
         // returned — leaving Home, Continue Watching and the watchlist showing
         // the PREVIOUS user's world until the viewer switched profiles away and
         // back, which is the only thing that moved the namespace.
-        guard let scoped = trackerScopedNamespace else { return false }
+        guard let scoped = trackerScope.namespace else { return false }
         return scoped == profilesModel.activeNamespace
-            && trackerScopedIdentityGeneration == plexHomeUsers.plexIdentityGeneration
+            && trackerScope.identityGeneration == plexHomeUsers.plexIdentityGeneration
     }
 
     public func ensureTrackersScopedToActiveProfile() async {
@@ -3299,7 +3207,7 @@ public final class AppState {
         let identityGeneration = plexHomeUsers.plexIdentityGeneration
         let changedViewer = !trackersAreScopedToActiveProfile
         if changedViewer {
-            trackerScopedNamespace = nil
+            trackerScope.namespace = nil
             accountsProviders.trackerWatchHistory.requestRefresh()
         }
         // Only a real change of WHO IS WATCHING invalidates the library index.
@@ -3335,26 +3243,12 @@ public final class AppState {
             // the accounts.
             identityIndex.reset()
         }
-        guard generation == trackerProfileGeneration else { return }
-        publicMetaDBService.selectProfile(namespace: ns)
-        await traktService.setActiveProfile(namespace: ns)
-        guard generation == trackerProfileGeneration else { return }
-        await simklService.setActiveProfile(namespace: ns)
-        guard generation == trackerProfileGeneration else { return }
-        await wetrakrService.setActiveProfile(namespace: ns)
-        guard generation == trackerProfileGeneration else { return }
-        await publicMetaDBService.refreshStatus()
-        guard generation == trackerProfileGeneration else { return }
-        await seerService.setActiveProfile(namespace: ns)
-        guard generation == trackerProfileGeneration else { return }
-        await anilistService.setActiveProfile(namespace: ns)
-        guard generation == trackerProfileGeneration else { return }
-        await malService.setActiveProfile(namespace: ns)
-        guard generation == trackerProfileGeneration else { return }
-        await lastfmService.setActiveProfile(namespace: ns)
-        guard generation == trackerProfileGeneration else { return }
-        trackerScopedNamespace = .some(ns)
-        trackerScopedIdentityGeneration = identityGeneration
+        guard await trackers.selectProfile(
+            namespace: ns, isCurrent: { generation == trackerProfileGeneration },
+            afterVideoAccounts: { await seerService.setActiveProfile(namespace: ns) }
+        ) else { return }
+        trackerScope.namespace = .some(ns)
+        trackerScope.identityGeneration = identityGeneration
         if changedViewer { accountsProviders.trackerWatchHistory.requestRefresh() }
         Task { await self.synchronizeTrackerHistoryOnForeground() }
         // Refill what the reset emptied, now that the trackers are actually

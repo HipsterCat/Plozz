@@ -889,10 +889,10 @@ headers when updating the vendored sources, and update sources, public headers,
 binary checksums, and bundled notices together.
 
 Plozz pins the playback-corrected
-[AetherEngine fork](https://github.com/brandomoore/AetherEngine/tree/83fa3aa26960eaadb0da25ccdf974387a7b64514)
-at commit `83fa3aa26960eaadb0da25ccdf974387a7b64514`, integrating upstream
-**7.82.0** (`422784f7f1309129537f307decddb29acb093062`).
-Playback diagnostics show `AetherEngine v7.82.0`, read from the linked engine
+[AetherEngine fork](https://github.com/brandomoore/AetherEngine/tree/ffd6f631fc2107fa76acb838358557942c6538ec)
+at commit `ffd6f631fc2107fa76acb838358557942c6538ec`, integrating upstream
+**7.84.0** (`da31ca6ab0286ae2363c6a53b728f7379e81bd76`).
+Playback diagnostics show `AetherEngine v7.84.0`, read from the linked engine
 rather than a duplicated version constant. The exact fork commit remains in
 attributions because the upstream version does not identify Plozz's patches.
 This fork applies Volume Boost on decoded soundtracks and progressive native tracks.
@@ -934,15 +934,15 @@ Native audio readback and subtitle selection use bounded off-main media-selectio
 reads, so an unresponsive media service does not block the UI actor. Plozz treats
 AVFoundation's media-services reset as one fresh same-engine recovery, not a
 codec failure, and retains numeric audio-session failure evidence.
-The 7.82.0 integration uses FFmpegBuild 4.1.3 (FFmpeg n9.1) and LibDovi 2.2.0.
+The 7.84.0 integration uses FFmpegBuild 4.2.0 (FFmpeg n9.1) and LibDovi 2.2.0.
 The fork preserves authored seek intervals alongside the upstream HLS timeline
 origin and reports native subtitle selection from the bounded readback. MetalFX
 spatial scaling requires tvOS 27.2; earlier systems retain their existing fallback.
 The fork also backports the [software VOD read-ahead fix](https://github.com/superuser404notfound/AetherEngine/commit/f9db2e897a1e762af56034d5f15b5229f1e8bf50):
 when video packets are stored far ahead of audio in a file, the decoder can read
 on to reach the audio without repeatedly buffering. Live playback keeps its packet cap.
-Plozz opts out of the engine's new progressive-segment default except for the
-existing eligible remote-file route; read-ahead and live buffering remain unchanged.
+On iOS and tvOS, Plozz opts out of progressive segments except for eligible
+remote HEVC files. Native macOS retains the engine's progressive VOD default.
 Plozz keeps reading embedded fonts at open so the overlay and frame renderer
 both have the authored typefaces for the first subtitle.
 VC-1 and WMV3 software decoding now uses frame threads. The fork retains
@@ -953,7 +953,9 @@ the existing packet ceiling. The optional frame ASS patch is rebased to this pin
 It adds upstream AAC/PCE handling, PCM decoder coverage, subtitle-seek corrections
 and bounded packet-cache waits. Our authored intervals, custom-title MEL
 inspection and cancellation, and native selection-reader fixes remain intact.
-Plozz keeps Now Playing ownership; the new engine-owned publishers stay off.
+On iOS and tvOS Plozz keeps Now Playing ownership; the engine-owned publishers
+stay off. The [native Mac client](../Sources/AppShellMac/README.md) uses
+the engine's shared macOS publisher for its custom playback surfaces.
 Only the `DolbyVisionFelCurves` optional component is compiled. The fork explicitly
 defines it for Xcode, which does not forward the transitive SwiftPM trait define;
 integration tests assert the linked capability, not just manifest intent.
@@ -1304,7 +1306,21 @@ code, including MEL metadata conversion. Open-source licensing and Apple API ava
 are not a substitute for reviewing the actual shipped implementation and applicable
 third-party rights.
 
-## Remote HEVC Matroska startup
+## Remote Matroska startup
+
+On iOS, iPadOS, tvOS and native macOS, `EngineTransport` configures startup
+after resolving the source and applying the viewer's buffer preference. For
+original HTTP(S) H.264 and HEVC Matroska files, Aether requests the first
+4 MiB instead of 32 MiB on resume. Large headers may require another request.
+Starting from zero and later range reads keep their normal sizes.
+
+With **Video buffer** set to **Automatic** and a declared video bitrate of at
+least 16 Mbps, the native remux targets one-second segments instead of four.
+Keyframe spacing limits the actual cuts. Aether scales the automatic window
+to retain roughly 40 seconds, so diagnostics report the same target even when
+the segment count grows. Shorter cuts cost more temporary files and local
+requests. Explicit buffer presets retain their cuts and counts. The software
+decoder does not use this segment plan.
 
 When playing an original HTTP(S) file identified as HEVC in Matroska,
 Plozzigen lets AVPlayer read fragments of each local HLS segment as they are
@@ -1571,8 +1587,38 @@ retention assertions; they do not establish physical-device frame pacing.
 | Full-timeline seek | ✅ | ✅ (if not live transcode) |
 | PGS subtitles | ✅ (engine-owned subtitle paths) | ❌ (server burn-in needed) |
 | Spatial audio conversion with heights | ❌ (disabled; ordinary channel audio remains available) | ❌ |
-| DTS bitstream | ❌ (channel audio uses FLAC/E-AC-3 bridge) | ❌ |
-| TrueHD bitstream | ❌ (channel audio uses FLAC/E-AC-3 bridge) | ❌ |
+| DTS bitstream | Experimental on Apple TV; core only unless lossless formats are included | ❌ |
+| TrueHD bitstream | Experimental on Apple TV when lossless formats are included | ❌ |
+
+## Experimental HDMI audio passthrough
+
+Apple TV only, off by default. In Settings → Playback → Audio, **Standard**
+requests AC-3, E-AC-3 and DTS core. **Standard + lossless** additionally
+requests DTS-HD and TrueHD. Connect Apple TV directly to a compatible receiver
+for these formats. In Apple TV Settings → Video and Audio, turn off Enhance Dialogue
+and Reduce Loud Sounds. Under Audio Format, turn off Continuous Audio Connection
+and turn on Dolby Atmos. Start playback at low volume: incompatible
+equipment can produce loud static or silence even if tvOS accepts the output.
+App volume adjustments cannot safely scale the encoded signal.
+
+The on-demand player snapshots this device choice at load. Live TV, shared
+or muted players, previews and separate audio sources do not opt in. The engine
+requires an HDMI-only route, normal speed, no audio shaping and a compatible
+transport. A non-HDMI output temporarily disables passthrough. Returning to
+HDMI alone retries an eligible track once at the current playhead. Removing
+headphones can pause playback; switching back does not override that pause. The
+existing **Prefer lossless audio** setting still controls decoded audio where
+bridging is needed. Volume Boost and song identification do not process HDMI
+bursts. A receiver may take several seconds to lock after opening, seeking or
+resuming. A successful load does not establish what the receiver decoded.
+
+This is not a native compressed HDMI handoff. The [engine](https://github.com/brandomoore/AetherEngine/blob/ffd6f631fc2107fa76acb838358557942c6538ec/Sources/AetherEngine/Audio/BitstreamOutput.swift)
+plays a silent media clip to prepare the link and sends IEC 61937 bursts
+described as linear PCM. [FFmpeg's S/PDIF muxer](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavformat/spdifenc.c)
+reads packet headers and timing, builds MAT frames for TrueHD and can drop
+DTS-HD extensions when the transport cannot carry them. Neither the setting
+nor a stream-copy diagnostic guarantees lossless delivery or spatial playback.
+The optional object renderers remain disabled.
 
 ## AirPlay 2 / HomePod Audio Recovery
 

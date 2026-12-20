@@ -513,6 +513,9 @@ Shared production changes invalidate every consumer. Unknown paths, configuratio
 and tooling are conservatively shared inputs; ordinary documentation and the
 completed localization snapshot do not invalidate compilation. Documentation
 explicitly consumed as a target resource still does.
+An unrelated XcodeGen template (for example, a UI probe) does not block
+validation. If a selected scheme reaches an unexpanded target, scoping fails
+rather than reusing evidence with unknown dependencies.
 Run whole-tree architecture and test-hygiene guards on every invocation,
 including when package-test evidence is reused.
 
@@ -638,9 +641,9 @@ bundle finishes — unlike the final `** TEST FAILED **` banner, which is
 block-buffered and often only reaches the log once the process is killed. Once
 every expected bundle has reported, the script
 waits `PLOZZ_VERDICT_GRACE` (default 6s, polled every `PLOZZ_POLL_SECS`=2s) for a
-clean exit, then checks for a finalized `xcresult` before reaping teardown. A
-from-clean retry is now only attempted when the run produced **no** results at
-all — the case it was actually meant for.
+clean exit, then checks for a finalized `xcresult` before reaping teardown.
+A watchdog timeout fails the run without wiping DerivedData or retrying a
+cold build. The separate retry for completed, failing suites is unchanged.
 
 The poll interval matters as much as the grace: at the original 10s granularity a
 20s grace could take 30s to fire, so every *green* run paid up to half a minute
@@ -891,6 +894,13 @@ for the full 44-point hit area. Use its AX frames for measurements.
 same Live player with its presentation-controls row over the upper-left corner.
 The fullscreen row must clear the camera; the compact row must use only its
 preview-local spacing.
+
+For a folded Duo Home return, start a Continue Watching title directly in
+landscape, close it, then tap the profile avatar to open Settings. Repeat on a
+warm launch and in the opposite orientation. Check that the avatar stays visible
+at its original position through the slide and remains a single hittable button
+after the portrait snapshot is gone.
+
 For visual evidence capture the whole folded display with
 `xcrun simctl io "$PLOZZ_SIM_ID" screenshot --display=1 player.png`, not an
 XCTest app crop. For the Big Buck Bunny footage capture, place a rights-cleared

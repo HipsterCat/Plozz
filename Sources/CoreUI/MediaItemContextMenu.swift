@@ -278,6 +278,7 @@ public struct MediaItemContextMenu: ViewModifier {
     @Environment(\.mediaItemActionHandler) private var handler
     @Environment(\.mediaItemActionContext) private var context
     @Environment(\.mediaItemNavigator) private var navigator
+    @Environment(\.mediaTitleActions) private var titleActions
     /// Navigation must wait for the native context menu's rollback animation.
     /// tvOS keeps a snapshot of the lifted card alive for roughly 300 ms after an
     /// action is chosen; replacing the screen during that window orphans the poster
@@ -296,33 +297,37 @@ public struct MediaItemContextMenu: ViewModifier {
 
     public func body(content: Content) -> some View {
         let actions = availableActions()
-        if !actions.isEmpty {
+        let titleAction = titleActions?.action(for: item)
+        if !actions.isEmpty || titleAction != nil {
             #if os(tvOS)
             if nativeControl {
                 content
                     .environment(\.nativeMediaItemMenu, NativeMediaItemMenu(
                         item: item, actions: actions, context: context,
                         handlerIdentity: handler.map(ObjectIdentifier.init),
-                        navigator: navigator, perform: perform,
+                        navigator: navigator, titleAction: titleAction, perform: perform,
                         onPresentationChanged: onNativePresentationChanged
                     ))
                     .mediaItemMenuNavigation(target: $pendingNavigationTarget)
             } else {
-                swiftUIMenu(content: content, actions: actions)
+                swiftUIMenu(content: content, actions: actions, titleAction: titleAction)
             }
             #else
-            swiftUIMenu(content: content, actions: actions)
+            swiftUIMenu(content: content, actions: actions, titleAction: titleAction)
             #endif
         } else {
             content
         }
     }
 
-    private func swiftUIMenu(content: Content, actions: [MediaItemAction]) -> some View {
+    private func swiftUIMenu(content: Content, actions: [MediaItemAction], titleAction: MediaTitleAction?) -> some View {
         let setApart = actions.filter(\.isSetApartInMenu)
         let main = actions.filter { !$0.isSetApartInMenu }
         return content.contextMenu {
             menuButtons(for: main)
+            if let titleAction {
+                Button(action: titleAction.perform) { Label(titleAction.title, systemImage: titleAction.symbol) }
+            }
             #if os(iOS)
             if let url = item.metadataProvenance.wetrakrWatchlistURL {
                 WetrakrWatchlistLink(url: url)
@@ -381,6 +386,7 @@ struct NativeMediaItemMenu {
     var context: MediaItemActionContext = .none
     var handlerIdentity: ObjectIdentifier?
     var navigator: MediaItemNavigator?
+    var titleAction: MediaTitleAction?
     let perform: (MediaItemAction) -> Void
     var onPresentationChanged: ((Bool) -> Void)? = nil
 }
@@ -436,6 +442,7 @@ final class NativeMediaItemMenuCoordinator: NSObject, UIContextMenuInteractionDe
             || self.configuration?.context.precedingContainerIDs != configuration?.context.precedingContainerIDs
             || self.configuration?.handlerIdentity != configuration?.handlerIdentity
             || self.configuration?.navigator != configuration?.navigator
+            || self.configuration?.titleAction?.scope != configuration?.titleAction?.scope
         let changed = scopeChanged || self.configuration?.actions != configuration?.actions || self.locale != locale
         if scopeChanged {
             presentationRevision += 1
@@ -481,6 +488,15 @@ final class NativeMediaItemMenuCoordinator: NSObject, UIContextMenuInteractionDe
             }
         }
         var children: [UIMenuElement] = configuration.actions.filter { !$0.isSetApartInMenu }.map(makeAction)
+        if let action = configuration.titleAction {
+            children.append(UIAction(
+                title: NativePosterText.localized(action.title).resolve(locale: locale),
+                image: UIImage(systemName: action.symbol)
+            ) { [weak self] _ in
+                guard let self, self.generation == generation else { return }
+                self.configuration?.titleAction?.perform()
+            })
+        }
         let separated = configuration.actions.filter(\.isSetApartInMenu)
         if !separated.isEmpty {
             children.append(UIMenu(options: .displayInline, children: separated.map(makeAction)))
@@ -584,27 +600,6 @@ extension MediaItem {
              .removeFromContinueWatching:
             return nil
         }
-    }
-
-    /// What "add to watchlist" means for this row.
-    ///
-    /// An episode is not watchlistable — you cannot save "episode 4" for later in
-    /// any sense a viewer means — so the subject of the gesture is the show it
-    /// belongs to. Without this the button simply vanished wherever a hero fronted
-    /// an episode, which is most of Continue Watching and every series page that
-    /// has resolved its next episode.
-    ///
-    /// Falls back to the item itself when the show cannot be identified, so the
-    /// button is never wired to something arbitrary.
-    public var watchlistSubject: MediaItem {
-        guard kind == .episode || kind == .season else { return self }
-        guard let seriesID else { return self }
-        return MediaItem(
-            id: seriesID,
-            title: parentTitle ?? title,
-            kind: .series,
-            sourceAccountID: sourceAccountID
-        )
     }
 
     /// The destination for "Go to Season". Preferred: the full **series** detail

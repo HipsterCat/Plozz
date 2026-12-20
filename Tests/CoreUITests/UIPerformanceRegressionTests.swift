@@ -7,7 +7,7 @@ import UIKit
 import XCTest
 
 /// Regression coverage for the tvOS Home/Showcase navigation UI (NEON point 4)
-/// and the season chip backing (NEON point 5) that live in CoreUI.
+/// and the season chip backing (NEON point 5) that live in PlozzCoreUI.
 @MainActor
 final class UIPerformanceRegressionTests: XCTestCase {
     // MARK: - Poster update gating

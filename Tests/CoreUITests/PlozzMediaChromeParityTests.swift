@@ -7,7 +7,7 @@ import XCTest
 
 /// The Top Shelf's progress bar is burned into a PNG by Core Graphics, so it
 /// cannot reference the SwiftUI colours the in-app bar uses — TopShelfKit is
-/// built into the extension and deliberately does not depend on CoreUI. The two
+/// built into the extension and deliberately does not depend on PlozzCoreUI. The two
 /// therefore carry the same greys as separate literals, and drifted once already
 /// (the shelf kept the old brand blue after the app moved to white).
 ///

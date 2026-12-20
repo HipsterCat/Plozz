@@ -209,6 +209,10 @@ for timing scope and scrolling limitations.
 
 ## Pending primary action
 
+On Apple TV, the Play menu builds disc and external-player actions in a separate
+view. Keep the selected item out of the inline menu's stored layout: duplicating
+it through the nested hero can exhaust the main stack before the page appears.
+
 During an iPhone swipe back, detail follows the finger while the Home hero and
 rows slide back into place together. With horizontal navigation bars, the system
 Back button fades in place; Home’s profile and audio controls still scroll away
@@ -223,6 +227,21 @@ the artwork; they must not be squeezed into its fixed height. Series seasons
 remain directly below the complete header. Cast & Crew precedes Related. Related
 renders only real results, including short rows, without a speculative skeleton.
 Its request still starts during page entry, not when the row scrolls into view.
+
+Compact series pages reserve the facts, synopsis and badge rows when opened
+from a sparse episode card. The trailer slot participates in action fitting
+before lookup completes. On a portrait-to-landscape player presentation, the
+last portrait frame covers the page's layout change until presentation ends.
+Playback prepares during rotation. Reveal the player only once the scene and
+window agree on its orientation and geometry. The player owns a single Close
+button through loading and transport startup; the transport reserves its space
+and waits for window insets before drawing the adjacent controls.
+
+On phones with a vertical bar, freeze the landscape player before dismissal
+changes the camera-safe corner. Slide that frame over the original portrait
+page until the bar edge and horizontal insets return. Never reuse the page
+across windows, profiles, or authorization changes. Check the entire slide:
+settled Home frames alone cannot detect a temporary change in card width.
 
 The native push is the mobile detail entrance. The title or ready logo, synopsis,
 badges, actions, and rows appear as soon as each is available, without an extra
@@ -285,10 +304,13 @@ queue activity take precedence, including queue items with no measurable progres
 Release days use the viewer's local calendar day, and missing dates are not guessed.
 The UIKit and SwiftUI hero renderers share the localized status and calendar symbol.
 
-On iPhone and iPad the season request icon beside Downloads appears only after
+On iPhone and iPad the season request icon appears only after
 Seerr coverage and any required local episode checks resolve. These checks stay
 off the browsing path and never block the page. On iOS 26 and later, the native
-toolbar expands its shared glass around the late request icon. If coverage
+toolbar expands its shared glass around the late request icon. On a vertical
+toolbar, Downloads stays at the top of the action group and Season Requests
+appears below it with the native insertion animation only. Horizontal toolbars
+keep Season Requests before Downloads at the trailing edge. If coverage
 arrives during a navigation push, only the toolbar insertion waits for native
 entry to finish. Returning to the same page does not replay the entrance.
 Reduce Motion skips it.

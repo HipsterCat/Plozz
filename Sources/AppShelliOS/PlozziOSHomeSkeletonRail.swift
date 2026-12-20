@@ -6,7 +6,7 @@ import SwiftUI
 
 /// Placeholder rail shown while a Home row's items are still loading.
 ///
-/// Reuses `CoreUI.SkeletonCardView` — the same placeholder card tvOS's
+/// Reuses `PlozzCoreUI.SkeletonCardView` — the same placeholder card tvOS's
 /// `HomeSkeletonView` renders — so both platforms share one definition of what a
 /// loading card looks like. Only the *rail* geometry is duplicated here, because
 /// the tvOS skeleton is built around overscan-safe screen padding and its own

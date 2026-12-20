@@ -496,7 +496,7 @@ public struct UserDefaultsLoadingMessageDeckStore: LoadingMessageDeckStore, @unc
     private let defaults: UserDefaults
     private let keyPrefix: String
 
-    public init(defaults: UserDefaults = .standard, keyPrefix: String = "CoreUI.LoadingMessageDeck") {
+    public init(defaults: UserDefaults = .standard, keyPrefix: String = "PlozzCoreUI.LoadingMessageDeck") {
         self.defaults = defaults
         self.keyPrefix = keyPrefix
     }

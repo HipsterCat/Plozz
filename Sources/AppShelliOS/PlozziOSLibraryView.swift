@@ -1,6 +1,7 @@
 #if os(iOS)
 import CoreModels
 import PlozzCoreUI
+import AppRuntime
 import FeatureHomeCore
 import FeatureSettings
 import Observation
@@ -202,8 +203,37 @@ struct PlozziOSLibraryCard: View {
     }
 }
 
+struct PlozziOSEditLibraryView: View {
+    let appModel: PlozziOSAppModel
+    var initialLibrary: AggregatedLibrary?
+    var parentalAccess: () -> Bool = { false }
+
+    var body: some View {
+        if appModel.isActiveProfileAuthorized, !appModel.isOfflineMode,
+           !appModel.managementRequiresParentalPIN || parentalAccess() {
+            LibraryPresentationSettingsView(
+                model: appModel.settings.libraryPresentation, cards: appModel.settings.cardStyle,
+                visibility: appModel.settings.homeVisibility,
+                accounts: appModel.accountsProviders.resolvedActiveAccounts.filter {
+                    $0.provider.kind != .mediaShare && $0.provider.kind != .iptv
+                },
+                loader: LibraryPresentationLoader(
+                    settings: appModel.settings.libraryPresentation, namespace: appModel.profiles.activeNamespace
+                ),
+                initialLibrary: initialLibrary
+            )
+            .id(appModel.navigationLibrariesScopeKey)
+        } else {
+            ContentUnavailableView("Setting unavailable", systemImage: "lock")
+        }
+    }
+}
+
 struct PlozziOSLibraryGridView: View {
     @Environment(PlozziOSAppModel.self) private var appModel
+    @Environment(\.plozziOSIsOverflowDestination) private var isOverflowDestination
+    @Environment(\.hasVisibleSettingsNavigationEntry) private var hasVisibleSettingsNavigationEntry
+    @Environment(\.plozziOSUsesVerticalToolbar) private var usesVerticalToolbar
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.plozzMetrics) private var metrics
@@ -223,6 +253,33 @@ struct PlozziOSLibraryGridView: View {
     /// carries it explicitly, like every other dependency on this route.
     private let scanStatus: ShareScanStatusModel?
     private let isCombinedLibrary: Bool
+    private let libraryKey: String?
+    private let onShowSettings: (() -> Void)?
+    @State private var editingLibrary = false
+
+    private var isPinnedLibrary: Bool { onShowSettings != nil && !isOverflowDestination }
+    private var usesHeaderActions: Bool { isPinnedLibrary && !usesVerticalToolbar }
+
+    private var profileAction: (() -> Void)? {
+        usesVerticalToolbar || !hasVisibleSettingsNavigationEntry || editableLibrary != nil ? onShowSettings : nil
+    }
+
+    private var editableLibrary: AggregatedLibrary? {
+        guard let libraryKey, !isCombinedLibrary, appModel.allowsHomeContentAccess,
+              !appModel.managementRequiresParentalPIN, !appModel.isOfflineMode,
+              let library = appModel.visibleNavigationLibraries.first(where: { $0.key == libraryKey }),
+              LibraryPresentationSettingsView.supportsEditing(library) else { return nil }
+        return library
+    }
+
+    private var editLibraryAction: (() -> Void)? {
+        guard editableLibrary != nil else { return nil }
+        let scope = appModel.navigationLibrariesScopeKey
+        return {
+            guard scope == appModel.navigationLibrariesScopeKey, editableLibrary != nil else { return }
+            editingLibrary = true
+        }
+    }
 
     init(
         viewModel: LibraryBrowseViewModel,
@@ -230,7 +287,9 @@ struct PlozziOSLibraryGridView: View {
         provider: any MediaProvider,
         settings: PlozziOSSettingsModel,
         scanStatus: ShareScanStatusModel? = nil,
-        isCombinedLibrary: Bool = false
+        isCombinedLibrary: Bool = false,
+        libraryKey: String? = nil,
+        onShowSettings: (() -> Void)? = nil
     ) {
         _viewModel = State(initialValue: viewModel)
         self.title = title
@@ -238,6 +297,8 @@ struct PlozziOSLibraryGridView: View {
         self.settings = settings
         self.scanStatus = scanStatus
         self.isCombinedLibrary = isCombinedLibrary
+        self.libraryKey = libraryKey
+        self.onShowSettings = onShowSettings
     }
 
     var body: some View {
@@ -245,6 +306,23 @@ struct PlozziOSLibraryGridView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if isPinnedLibrary {
+                        PlozziOSPageHeader(Text(verbatim: title)) {
+                            if usesHeaderActions {
+                                Group(subviews: queryControls) { controls in
+                                    ForEach(controls) { control in
+                                        control.plozziOSPageAction()
+                                    }
+                                }
+                                if let library = viewModel.fileBrowserLibrary {
+                                    fileBrowserLink(library).plozziOSPageAction()
+                                }
+                                if let profileAction {
+                                    PlozziOSSettingsAvatarButton(onEditLibrary: editLibraryAction, action: profileAction)
+                                }
+                            }
+                        }
+                    }
                     if viewModel.availableContentModes.count > 1 {
                         PlozziOSLibraryContentModeControl(viewModel: viewModel)
                     }
@@ -257,7 +335,7 @@ struct PlozziOSLibraryGridView: View {
                     }
                     .id(viewModel.contentMode)
                 }
-                .padding(.top, 8)
+                .padding(.top, isPinnedLibrary ? 0 : 8)
                 .padding(.bottom, 24)
                 // Include the top padding so changing modes returns to the true
                 // scroll edge instead of moving the header and navigation chrome.
@@ -271,10 +349,11 @@ struct PlozziOSLibraryGridView: View {
                 if let destination { proxy.scrollTo(destination.index, anchor: .top) }
             }
         }
-        .navigationTitle(title)
+        .navigationTitle(Text(verbatim: isPinnedLibrary ? "" : title))
         .environment(\.plozzCardCaptionView, viewModel.browseScope.cardCaptionView(for: viewModel.contentMode))
         .environment(\.plozzArtworkArea, nil)
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbarTitleDisplayMode(.inline)
+        .toolbar(usesHeaderActions && horizontalSizeClass == .compact ? .hidden : .visible, for: .navigationBar)
         .navigationDestination(item: $selectedRecommendedItem) { route in
             PlozziOSItemDetailView(
                 appModel: appModel,
@@ -317,18 +396,34 @@ struct PlozziOSLibraryGridView: View {
             }
         }
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                queryControls.labelStyle(.iconOnly)
+            if !usesHeaderActions {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    queryControls.labelStyle(.iconOnly)
+                    if onShowSettings == nil, let editLibraryAction {
+                        Button("Edit library", systemImage: "pencil", action: editLibraryAction)
+                            .accessibilityIdentifier("library-edit")
+                    }
+                }
+                if let profileAction {
+                    PlozziOSSettingsToolbarItem(onEditLibrary: editLibraryAction, action: profileAction)
+                }
+                if let library = viewModel.fileBrowserLibrary {
+                    ToolbarItem(placement: .primaryAction) { fileBrowserLink(library) }
+                }
             }
-            if let library = viewModel.fileBrowserLibrary {
-                ToolbarItem(placement: .primaryAction) {
-                    NavigationLink(
-                        value: PlozziOSLibraryRoute(
-                            library: library,
-                            accountID: library.sourceAccountID ?? provider.session.server.id
-                        )
-                    ) {
-                        Label("Browse Files", systemImage: "folder")
+        }
+        .plozzSheet(isPresented: $editingLibrary) {
+            NavigationStack {
+                Group {
+                    if let editableLibrary {
+                        PlozziOSEditLibraryView(appModel: appModel, initialLibrary: editableLibrary)
+                    } else {
+                        ContentUnavailableView("Setting unavailable", systemImage: "lock")
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close", systemImage: "xmark") { editingLibrary = false }
                     }
                 }
             }
@@ -373,10 +468,13 @@ struct PlozziOSLibraryGridView: View {
         case .loaded(let loaded):
             let sections = viewModel.visibleRecommendedRows(loaded)
             if sections.isEmpty {
-                ContentUnavailableView(
-                    "No visible rows", systemImage: "rectangle.grid.1x2",
-                    description: Text("Show rows in Settings > Screens & Navigation > Customize Libraries.")
-                )
+                ContentUnavailableView {
+                    Label("No visible rows", systemImage: "rectangle.grid.1x2")
+                } actions: {
+                    if editableLibrary != nil {
+                        Button("Edit library") { editingLibrary = true }.plozzInlineActionButton()
+                    }
+                }
             }
             VStack(alignment: .leading, spacing: PlozziOSMediaRailLayout.sectionGap(metrics: metrics)) {
                 ForEach(sections) { section in
@@ -493,6 +591,14 @@ struct PlozziOSLibraryGridView: View {
         }
         ContentFailureActions(report: diagnostic.map(PlaybackDiagnosticReport.library)) {
             Task { await retry() }
+        }
+    }
+
+    private func fileBrowserLink(_ library: MediaLibrary) -> some View {
+        NavigationLink(value: PlozziOSLibraryRoute(
+            library: library, accountID: library.sourceAccountID ?? provider.session.server.id
+        )) {
+            Label("Browse Files", systemImage: "folder")
         }
     }
 

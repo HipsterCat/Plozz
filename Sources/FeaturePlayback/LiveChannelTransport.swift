@@ -604,10 +604,10 @@ struct LiveChannelOverlay: View {
 
     private var menuCapabilities: PlayerEngineCapabilities {
         #if os(tvOS)
-        let capabilities = tracks.engine.capabilities.subtracting(.playbackSpeed)
+        let capabilities = tracks.trackCapabilities.subtracting(.playbackSpeed)
         return tracks.continuesExternally ? capabilities.subtracting(.videoZoom) : capabilities
         #else
-        return tracks.engine.capabilities
+        return tracks.trackCapabilities
         #endif
     }
 
@@ -1954,6 +1954,7 @@ struct WindowSafeAreaPadding: ViewModifier {
     var clearsCameraByRow = false
     var centeredControlHeight: CGFloat?
 
+    @Environment(\.playerWaitsForWindowInsets) private var waitsForInsets
     @Environment(\.layoutDirection) private var layoutDirection
     @State private var window = WindowSafeArea()
 
@@ -1974,6 +1975,9 @@ struct WindowSafeAreaPadding: ViewModifier {
         // A corner card needs one margin that stays safe throughout its vertical travel.
         let cornerMargin = max(bottomMargin, trailingMargin, rtl ? insets.left : insets.right)
         content
+            // Newly mounted transport rows must not draw at the minimum
+            // margin for one frame before the window reports its cutout.
+            .opacity(waitsForInsets && isEnabled && clearsCameraByRow && window.size == .zero ? 0 : 1)
             .environment(\.playerCameraCorners, corners)
             .environment(\.playerCornerPadding, EdgeInsets(
                 top: 0, leading: max(0, bottomMargin - max(horizontal, leading)),

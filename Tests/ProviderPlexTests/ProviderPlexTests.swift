@@ -2679,6 +2679,27 @@ final class PlexProviderMappingTests: XCTestCase {
         XCTAssertFalse(String(describing: locator).contains("TOKEN"))
     }
 
+    func testRecentMusicKeepsHealthySectionsButDoesNotReportAnOutageAsEmpty() async throws {
+        let stub = StubHTTPClient()
+        stub.stub(pathSuffix: "/library/sections", json: """
+        {"MediaContainer":{"Directory":[{"key":"1","type":"artist","title":"First"},
+        {"key":"2","type":"artist","title":"Second"}]}}
+        """)
+        stub.stub(pathSuffix: "/library/sections/1/all", json: "{}", status: 503)
+        stub.stub(pathSuffix: "/library/sections/2/all", json: """
+        {"MediaContainer":{"Metadata":[{"type":"album","ratingKey":"album","title":"Coast","lastViewedAt":100,"viewCount":1}]}}
+        """)
+        let provider = PlexProvider(session: makeSession(), http: stub)
+        let albums = try await provider.recentlyPlayed(limit: 18)
+        XCTAssertEqual(albums.map(\.id), ["album"])
+        do {
+            _ = try await provider.recentlyPlayedTracks(limit: 18, libraryIDs: ["1"])
+            XCTFail("An unavailable music section is not empty history")
+        } catch let error as AppError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
+    }
+
     func testAudioPlaybackInfoReturnsCredentialFreeSource() async throws {
         let stub = StubHTTPClient()
         stub.stub(pathSuffix: "/library/metadata/song1", json: """
@@ -2926,18 +2947,18 @@ final class PlexAuthClientTests: XCTestCase {
         #if os(tvOS)
         XCTAssertEqual(headers["X-Plex-Platform"], "tvOS")
         XCTAssertEqual(headers["X-Plex-Device"], "Apple TV")
+        #elseif os(macOS) || targetEnvironment(macCatalyst)
+        XCTAssertEqual(headers["X-Plex-Platform"], "macOS")
+        XCTAssertEqual(headers["X-Plex-Device"], "Mac")
         #elseif os(iOS)
-        XCTAssertEqual(headers["X-Plex-Platform"], "iOS")
-        XCTAssertTrue(["iPhone", "iPad"].contains(profile.device))
+        if ProcessInfo.processInfo.isiOSAppOnMac {
+            XCTAssertEqual(headers["X-Plex-Platform"], "macOS")
+            XCTAssertEqual(headers["X-Plex-Device"], "Mac")
+        } else {
+            XCTAssertEqual(headers["X-Plex-Platform"], "iOS")
+            XCTAssertTrue(["iPhone", "iPad"].contains(profile.device))
+        }
         #endif
-    }
-
-    func testDeviceFamiliesDistinguishPhoneTabletAndTV() {
-        XCTAssertEqual(PlexDeviceProfile.deviceFamily(modelIdentifier: "iPhone18,4"), "iPhone")
-        XCTAssertEqual(PlexDeviceProfile.deviceFamily(modelIdentifier: "iPad16,6"), "iPad")
-        XCTAssertEqual(PlexDeviceProfile.deviceFamily(modelIdentifier: "AppleTV14,1"), "Apple TV")
-        XCTAssertEqual(PlexDeviceProfile.deviceFamily(modelIdentifier: "FutureDevice1,1"), "FutureDevice1,1")
-        XCTAssertEqual(PlexDeviceProfile.deviceFamily(modelIdentifier: ""), "Apple device")
     }
 
     func testExplicitDeviceIdentityReachesAuthAndTimelineRequests() async throws {

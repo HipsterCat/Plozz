@@ -430,7 +430,7 @@ struct ShareLibraryStatusPanel: View {
     /// ``ShareScanState/phase`` rather than being re-derived here — this used to
     /// carry its own copy of the scanning/enriching rule and its own two strings,
     /// which is exactly how the two surfaces would drift. The phase and the
-    /// detail's own copy words (`CoreUI.scanProgressDetailText`) are each real
+    /// detail's own copy words (`PlozzCoreUI.scanProgressDetailText`) are each real
     /// resources, so composing them with `Text` — not interpolating one into the
     /// other — keeps both independently translatable and the counts pluralizable,
     /// without the "%@ · %@" no-words-in-the-key trap.

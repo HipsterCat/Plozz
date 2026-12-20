@@ -3,6 +3,11 @@
 The Foundation-only, **zero-dependency** core of Plozz. Defines the domain
 language every other module speaks.
 
+When a Live TV provider already reads the lineup to check availability,
+`discoverLiveTV(forceRefresh:)` returns both results. Importers recheck the
+account and source before using that lineup. Providers with separate discovery
+and channel requests keep their existing refresh and fetch behavior.
+
 ## Tracker activation
 
 For Trakt, Simkl, WeTrakr, AniList, MyAnimeList and Last.fm, `TrackerActivationStore`
@@ -117,6 +122,11 @@ checks, not an atomic transaction with either remote service.
 
 - Domain value types: `MediaItem`, `MediaLibrary`, `MediaServer`,
   `UserSession`, `Account`, `Profile`, `MusicTrack`, `Person`, etc.
+- `MusicQueueOrder` shares occurrence identity, reversible shuffle, edits
+  and Previous, Next and natural-end decisions across Mac, mobile and TV.
+- An explicit `MediaItemMutation.played` change updates both the played
+  badge and the completion flag used by Unwatched. Progress alone does not
+  clear an earlier completion.
 - `MediaItem` retains optional confirmed original language, series production
   status and whole-title catalog season/episode totals. These are independent
   of local ownership, unwatched counts, schedules and playable audio languages.
@@ -147,11 +157,14 @@ checks, not an atomic transaction with either remote service.
 - `PlaybackSettings.identifySongs` (#351) is a profile preference, on by
   default; payloads written before it existed decode as on.
 - `PlaybackSettings.cinemaPreviews` travels in the same profile playback
-  payload, including transfer and sync. Missing or unrecognized preview
-  settings leave previews off without resetting other playback choices.
+  payload, including transfer and sync. Profiles without a cinema preference
+  default to Server for movies with zero Plex trailers. Saved choices, including
+  Off, take precedence. Unrecognized settings disable previews without resetting
+  other playback choices.
   `CinemaPreviewSettings` bounds the count on decode, edits and source changes:
-  1–5 for Automatic and Plozz, 0–5 for Plex in Server only (zero requests the
-  pre-roll only). Jellyfin and Emby determine their own count. The profile's
+  1–5 for Automatic and Plozz, 0–5 for Plex in Server (zero requests the
+  pre-roll only). Switching from zero to library picks starts at two.
+  Jellyfin and Emby determine their own count. The profile's
   `LibraryContentLayout` uses `AggregatedLibrary.key` for Plozz trailer picks,
   independently of the order and visibility of shortcuts in navigation.
 - `LosslessAudioSettingsStore` defaults on and remains device-local across
@@ -209,6 +222,9 @@ checks, not an atomic transaction with either remote service.
   preserves explicit and absent IDs, and retries interrupted writes against
   that frozen plan. An absent set after cutover grants nothing. Unconfirmed
   writes deny access until their requested value can be verified.
+  Device Setup leaves omitted selections and a configured default profile
+  untouched. An explicit empty list removes access; other selections are limited
+  to accounts in the transfer. Single-server setup never changes memberships.
 - Shared profile migration writes memberships before the roster and retires
   legacy copies only after every write succeeds. Failed writes retain the legacy
   roster as the local authority, including edits made before retry. A failed
@@ -274,7 +290,9 @@ checks, not an atomic transaction with either remote service.
   `CollectionPreviewLoader` shares bounded membership paging with Hero, validates
   page progress and identity, and never treats a selected library as inferred
   membership for returned titles.
-  `HomeContentPager` completes explicit sort/filter inventories with rolling
+  `HomeContentPager` can advance selected default-order sources while keeping
+  the other sources' cursors, buffered cards and committed results intact.
+  It completes explicit sort/filter inventories with rolling
   200-item library/collection/playlist requests, with at most three source-page
   requests running across the entire traversal. A fresh library starts with
   one fully enriched item to learn continuation before parallel page loading.
@@ -407,6 +425,21 @@ Next Up rows and their saved positions. Remove means hidden, not deleted;
 re-adding appends the section and retains its other settings. No-op actions
 do not turn a preset into a custom arrangement. Writes use the existing
 profile-scoped store and never mutate whole-library availability.
+
+**Shuffle daily** is off by default. The Home load captures a local calendar
+day, not a timer or a saved permutation. Only presentation shuffles the enabled
+rows, leaving pinned IDs in their manual or preset slots. The editor still
+reads and writes the unshuffled order. Continue Watching, Watchlist and Upcoming
+start pinned unless the profile already has a saved pin selection. An empty
+selection is explicit too. Pins and the shuffle preference travel with the
+profile, independently of preset selection.
+
+Custom rows combine their sources by default. With daily rotation enabled,
+`CollectionSection.presented` cycles through eligible sources in selection
+order, using the same day for preview, loading, diagnostics and browsing.
+The active source supplies the default heading. An explicit name overrides
+it; the editor and profile retain the complete source list. A new Home load
+can advance the day; opening the editor and paging do not advance it.
 
 Next Up merges into Continue Watching by default for every preset and for stored
 settings without a merge preference. An explicit opt-out remains profile-scoped
@@ -620,6 +653,9 @@ changes playback identity or server authentication.
 
 `seriesArtworkReferences` excludes episode stills and tries genuine series
 sidecars before remote series fallbacks, including on landscape surfaces.
+Spoiler-protected cards use `protectedSeriesArtworkReferences` to also reject
+resized copies of the episode frame. Widget snapshots apply the same filter
+after combining library and online candidates, before reading cached images.
 Online-first presentation remains the shared renderer's responsibility.
 
 Multi-role consumers pair their library-reference ladder with

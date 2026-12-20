@@ -12,9 +12,10 @@ configuration and credentials out of committed guidance.
 
 - Read the relevant code and module README before editing. Check the working
   tree and preserve unrelated or uncommitted work.
-- For Discord screenshots in issue reports or replies, use the
-  [mirrored screenshot reader](docs/discord-bridge.md#reading-mirrored-screenshots)
-  rather than relying on a previously copied CDN link.
+- For Discord screenshots and videos in issue reports or replies, use the
+  [mirrored media reader](docs/discord-bridge.md#reading-mirrored-screenshots).
+  Retrieve the original recording and choose the analysis method that best
+  fits the report and available tools. Preview frames are optional.
 - For Live TV changes, consult the [IPTV history](docs/iptv-history.md) for
   historical context, not a specification.
 - Keep changes focused on the requested behavior. Reuse existing helpers,
@@ -75,6 +76,12 @@ Select the smallest checks that cover the actual risk using
 behavior, check affected platforms and providers, and expand coverage when the
 evidence requires it. Do not describe a focused run, skipped test, or missing
 result as a full pass.
+
+At each meaningful UI handoff (feature, fix or revision), run the
+[visual review workflow](docs/screenshots.md#feature-review) and **show the
+result inline**. Scope feedback rounds to what changed, include motion when
+it matters, and follow the small-change and reuse rules there. Never substitute
+another screen or present stale evidence as current.
 
 For observing real behaviour on a simulator or a physical device — log capture,
 frame recording, in-app presentation diagnostics, and which paths need a human —

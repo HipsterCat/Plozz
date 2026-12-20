@@ -24,7 +24,7 @@ public struct MetadataEnrichmentDiagnosticsSnapshot: Sendable, Equatable {
     public var metadataCountPerSource: [MetadataSource: Int]
 
     /// Current size, in bytes, of the derived-artwork cache
-    /// (`CoreUI.LocalArtworkDerivedCache`). `nil` when unavailable on this platform.
+    /// (`PlozzCoreUI.LocalArtworkDerivedCache`). `nil` when unavailable on this platform.
     public var artworkCacheBytes: Int?
 
     /// Current size, in bytes, of the resolved-URL metadata cache

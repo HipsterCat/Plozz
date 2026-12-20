@@ -1,6 +1,7 @@
 #if os(tvOS)
 import CoreModels
 @testable import PlozzCoreUI
+@testable import SharedRendering
 import SwiftUI
 import UIKit
 import XCTest

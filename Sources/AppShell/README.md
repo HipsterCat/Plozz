@@ -1,11 +1,14 @@
 # AppShell
 
-Mobile Downloads and Music use a large leading title beside their
+Mobile Downloads, Music and pinned libraries use a large leading title beside their
 circular page actions. This single header row scrolls with the content. More
 navigation and the regular-width sidebar toggle retain their native bar.
 Profiles, the Downloads gear and Discover filter share
 [CoreUI's page-action geometry](../CoreUI/README.md). Header owners do not add
 separate page-specific top or horizontal padding.
+When the system provides a vertical toolbar (including iPhone Duo), the
+profile action stays pinned to the rail instead of appearing in the scrolling
+header. The toolbar edge, not the device name or screen width, selects this layout.
 
 Search uses the same header and action geometry, including its editing Cancel
 button. Its field, section headings, and artwork share the header's horizontal
@@ -23,6 +26,13 @@ Top tabs and the overlapping sidebar retain their transparent treatment.
 The composition root. Wires every other module into a single running app
 and owns the top-level navigation, profile selection, and provider
 registry.
+
+Both roots expose MDBList to Settings, Home editors and media actions only for
+the authorized, non-Kids viewer once the tracker namespace matches. Offline mode
+on mobile hides the integration. A changed MDBList connection replaces the
+retained Home model, not the account scope used by Top Shelf or media links.
+Home and previews use the same scoped list reader. An unverified or managed Plex
+Home mapping cannot opt into unavailable catalog titles.
 
 ## Responsibility
 
@@ -46,7 +56,9 @@ registry.
   (`shouldStorePreferencesForCurrentUser`) for the `user-management`
   entitlement.
 - `AddAccountView` — first-run "add another server" flow that routes
-  into `FeatureDiscovery` and `FeatureAuth`.
+  into `FeatureDiscovery` and `FeatureAuth`. First-run provider selection,
+  diagnostics consent and mobile setup import use the shared `PlozzSetupWordmark`
+  without the launch mascot.
 - `LibraryDiscoveryModel` — per-account "what libraries does this server
   expose?" coordination.
 - `MediaItemActionCoordinator` — the cross-feature action bus (play,
@@ -162,12 +174,11 @@ registry.
   both Upcoming feeds send the selected display language (for example `pt-BR`)
   without the device's date and number formatting overrides.
 
-- **Mobile Settings does not require an inherited language model.** The mobile
-  app model owns the existing app-wide language preference and passes that same
-  instance to the root `AppLanguageScope` and every Settings language picker,
-  including search destinations. A detached Settings presentation cannot trap
-  on a missing observable environment object or create a second preference model.
-  The existing mobile persistence key and tvOS profile-scoped behavior are unchanged.
+- **Mobile Settings does not require an inherited language model.** The active
+  profile's settings supply the same model to `AppLanguageScope`, Settings,
+  search destinations and download artwork. Switching profiles replaces the
+  model without recreating the root. The primary profile keeps the original
+  key; existing mobile profiles inherit the former shared choice once.
 
 - **Returning from Settings restores pinned-page focus.** Settings is hosted
   outside the navigation rail. Its Back action uses the same destination
@@ -457,6 +468,10 @@ registry.
 
 ## Appearance onboarding
 
+The provider chooser shows one logo on Apple TV, iPhone, iPad and Mac. The
+default is the Plozz wordmark. Changing **Plozz logo** replaces it with
+Plozzy or the Classic pixel TV; it does not add another image.
+
 On Apple TV, iPhone, and iPad, the app verifies the saved household before
 starting sign-in. The remembered viewer is resolved against that same roster.
 If the roster or a still-authoritative legacy parental PIN cannot be read, Retry
@@ -667,6 +682,11 @@ enabled video libraries as native tab/sidebar destinations. Its navigation
 editor uses the same inventory and profile-scoped hide/order preferences.
 Library routes keep account-qualified identity and use the existing library
 browser; long lists use native overflow rather than dropping destinations.
+Direct library tabs share the scrolling page header with Downloads. More and
+pushed libraries keep their inline title and Back action. On an editable library
+tab, including one under More, the profile menu offers **Edit library** and
+**Settings**. A library pushed from another page keeps its own edit action
+without inheriting the tab's profile menu.
 Mobile Libraries settings and navigation refresh through the same scoped
 discovery path, using `FeatureHomeCore.NavigationLibraryDiscovery` for the
 same supersession/cancellation protection as Apple TV. Disabled or removed

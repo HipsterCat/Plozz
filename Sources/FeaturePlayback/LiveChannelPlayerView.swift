@@ -788,6 +788,11 @@ public struct LiveChannelPlayerView: View {
                 guard !isExpanded else { return }
                 model?.togglePlayPause()
             }
+            .onReceive(NotificationCenter.default.publisher(for: LiveVoiceCommand.requested)) { note in
+                guard let command = note.object as? LiveVoiceCommand, isActive, isAudible, countsAsWatching,
+                      isAuthorized, sourceMatchesCurrentModel, let model else { return }
+                command.handle { try handleVoice($0, model: model) }
+            }
             .onChange(of: playbackRequest, initial: true) { _, _ in updateSource() }
             .onChange(of: source) { _, _ in
                 touchGestures.cancel()
@@ -1446,6 +1451,33 @@ public struct LiveChannelPlayerView: View {
         )
     }
 
+    private func handleVoice(_ action: LiveVoiceCommand.Action, model: LiveChannelPlayerModel) throws {
+        switch action {
+        case .control(.stop): onStopPlayback()
+        case .control(.pause), .control(.resume):
+            guard model.canPause else { throw AppError.accessRestricted }
+            let wantsPause = if case .control(.pause) = action { true } else { false }
+            if (model.userPaused || model.phase == .paused) != wantsPause { togglePlayPause() }
+        case .control(.next): onNextChannel()
+        case .control(.previous): onPreviousChannel()
+        case .control(.skipBack), .control(.skipForward):
+            guard model.transportSeekRange != nil else { throw AppError.accessRestricted }
+            let intervals = touchSkipIntervals()
+            if case .control(.skipBack) = action { seek(by: -intervals.backward.seconds) }
+            else { seek(by: intervals.forward.seconds) }
+        case .seek(let seconds):
+            guard let range = model.transportSeekRange else { throw AppError.accessRestricted }
+            model.seek(to: range.lowerBound + seconds)
+        case .control(.restart):
+            guard let range = model.transportSeekRange else { throw AppError.accessRestricted }
+            model.seek(to: range.lowerBound)
+        case .volume(let percent):
+            guard let player = model.engine.nowPlayingPlayer else { throw AppError.accessRestricted }
+            player.volume = Float(percent) / 100
+        default: throw AppError.accessRestricted
+        }
+    }
+
     private func togglePlayPause() {
         guard let model else { return }
         noteInteraction()
@@ -1896,6 +1928,7 @@ private final class LiveChannelPlayerPlaybackState {
 @MainActor
 @Observable
 private final class LiveChannelPlayerTrackState {
+    private(set) var capabilities: PlayerEngineCapabilities?
     private(set) var audioTracks: [MediaTrack] = []
     private(set) var subtitleTracks: [MediaTrack] = []
     private(set) var selectedAudioID: Int?
@@ -1954,6 +1987,8 @@ private final class LiveChannelPlayerTrackState {
     ///   subtitle selection sent now will be honoured.
     func refresh(engine: any LiveChannelEngine, isReady: Bool = true) {
         refreshStyle(engine: engine)
+        // A renderer can change boost eligibility without changing the track list or applied level.
+        capabilities = engine.capabilities
         let audio = engine.audioTracks
         let captions = engine.subtitleTracks
         if audio != audioTracks { audioTracks = audio }
@@ -2000,6 +2035,7 @@ private final class LiveChannelPlayerTrackState {
 
     func resetProgramme() {
         appliedStyle = nil
+        capabilities = nil
         audioTracks = []
         subtitleTracks = []
         selectedAudioForSource = nil
@@ -2107,6 +2143,7 @@ final class LiveChannelPlayerModel {
     /// From this attempt's tune to its first frame on screen, for Playback Info.
     @ObservationIgnored private(set) var tuneToFirstFrameSeconds: TimeInterval?
     var audioTracks: [MediaTrack] { trackState.audioTracks }
+    var trackCapabilities: PlayerEngineCapabilities { trackState.capabilities ?? engine.capabilities }
     let audioEffects = PlayerAudioEffects()
     var volumeBoost: PlayerVolumeBoost { audioEffects.volumeBoost }
     var subtitleTracks: [MediaTrack] { trackState.subtitleTracks }

@@ -153,11 +153,13 @@ catalog query. Recheck the public SDK before claiming full Siri AI support.
   either choice can be combined with **Hide watched**. Leaving during that lookup does not advance
   pagination. Returning to a mounted Search retains its loaded rails while
   library matches refresh; ownership is not persisted as a shortcut.
-- **Publish one ranked list per search.** Libraries, studio credits and permitted
+- **Publish one ranked list per search on TV and mobile.** Libraries, studio credits and permitted
   discovery run concurrently. Search stays loading until it can rank their
   combined matches; a slow source can delay the first cards, but cannot reorder
   them after they appear. On-device title and studio lookups skip the network
-  debounce. Season availability badges can update in place without moving cards.
+  debounce. Native Mac opts into progressive results, so a completed local
+  account can appear while remote libraries or discovery are pending.
+  Season availability badges can update in place without moving cards.
   A same-query refresh keeps the previous list unless access is revoked; stale
   responses cannot replace a newer query.
 - **Provider-agnostic.** Search calls go through `MediaProvider`; nothing
@@ -192,8 +194,8 @@ and requested edition are both missing. Only exact title or original-title
 matches with the requested year are added. Finding `Blade Runner 2049` on the
 first request therefore does not trigger a second search for `Blade Runner`.
 
-For a single compact word with no whole movie/show or person hit from an
-account, Search can recover an indexed spelling such as `iron man` even when
+For a single compact word with no whole movie/show or person hit from any
+source, Search can recover an indexed spelling such as `iron man` even when
 the server returned weaker results. It checks up to three missing spaces and
 256 index records, skips ambiguous or disabled-library spellings, and retries
 only that account. The provider must return the whole title again; the index
@@ -210,7 +212,7 @@ results regardless of which search engine an individual server uses.
 
 ### Misspellings
 
-Only when **all literal results are empty** does the shared Apple TV/iPhone/iPad
+Only when **all literal results are empty** does the shared Apple TV/iPhone/iPad/Mac
 search try a spelling correction. Even a provider's alias or metadata hit keeps
 its place; typo results are never mixed into a successful search. The fallback
 accepts one inserted, missing, substituted or transposed letter in one word of
@@ -218,7 +220,8 @@ at least six letters. Its first two letters and all other words must match.
 Years, numbers, short titles and sequel markers are not spelling guesses.
 
 On a miss, Search can consult the current profile's on-device movie/series
-membership index. The spelling lookup is built lazily off the main actor per
+membership index. Mac supplies already-loaded, visible Home titles to the
+same lookup instead of scanning the catalog. The spelling lookup is built lazily off the main actor per
 snapshot; it checks at most 256 records across three length buckets, restricted
 to one account and its enabled libraries. Ambiguous indexed spellings are not
 retried. If no indexed title is known, the device spelling dictionary may

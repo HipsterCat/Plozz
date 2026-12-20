@@ -56,6 +56,7 @@ struct HomeEditorSaveAction: ViewModifier {
     var title: Text = Text("Save changes")
     let isEnabled: Bool
     let identifier: String
+    var dismissAfterSave = true
     let action: @MainActor () async throws -> Void
     @State private var isSaving = false
     @State private var saveFailed = false
@@ -87,7 +88,7 @@ struct HomeEditorSaveAction: ViewModifier {
                     try Task.checkCancellation()
                     try await action()
                     try Task.checkCancellation()
-                    dismiss()
+                    if dismissAfterSave { dismiss() }
                 } catch is CancellationError {
                     // Leaving an editor cancels its pending save, not the next page.
                 } catch {
@@ -138,7 +139,8 @@ struct HomeEditorRowLabel: View {
     let title: Text
     var subtitle: Text? = nil
     var value: Text? = nil
-    var accessory = "chevron.forward"
+    var accessory: String? = "chevron.forward"
+    var selectionNumber: Int?
     var titleSymbol: String? = nil
     var subtitleProvider: ProviderKind? = nil
     var mediaShareTransport: MediaShareTransportKind? = nil
@@ -155,6 +157,10 @@ struct HomeEditorRowLabel: View {
                             .settingsRowSecondary()
                             .accessibilityHidden(true)
                     }
+                    if subtitle != nil, let value {
+                        Spacer(minLength: 0)
+                        value.settingsRowSecondary()
+                    }
                 }
                 if let subtitle {
                     HStack(spacing: 6) {
@@ -170,10 +176,17 @@ struct HomeEditorRowLabel: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let value {
+            if subtitle == nil, let value {
                 value.settingsRowSecondary()
             }
-            Image(systemName: accessory).font(.footnote).settingsRowSecondary().accessibilityHidden(true)
+            if let accessory {
+                Image(systemName: accessory).font(.footnote).settingsRowSecondary().accessibilityHidden(true)
+            } else if let selectionNumber {
+                Text(selectionNumber, format: .number)
+                    .font(.footnote.bold())
+                    .frame(minWidth: 28, minHeight: 28)
+                    .background(.primary.opacity(0.15), in: Circle())
+            }
         }
         .multilineTextAlignment(.leading)
         .frame(minHeight: 44)
@@ -281,19 +294,29 @@ struct HomeRowLayoutFields: View {
     let allowsDefault: Bool
     let showsLogo: Bool
     let isShowcase: Bool
+    var showsPreviews = false
+    var previewItem: MediaItem?
+    var spoilers: SpoilerSettings = .default
 
     private var displayed: CollectionSection.CardStyle? { isShowcase ? style?.showcaseStyle : style }
 
     var body: some View {
-        SettingsMenuRow(title: "Layout", value: displayed.map { Text($0.title) } ?? Text("Default")) {
-            Picker("Layout", selection: Binding(get: { displayed }, set: { if $0 != displayed { style = $0 } })) {
-                if allowsDefault { Text("Default").tag(CollectionSection.CardStyle?.none) }
-                ForEach(CollectionSection.CardStyle.allCases.filter { $0 != .featured || !isShowcase }, id: \.self) { option in
-                    Text(option.title).tag(Optional(option))
+        if showsPreviews {
+            HomeRowLayoutPicker(
+                selection: $style, displayed: displayed, isShowcase: isShowcase,
+                item: previewItem, spoilers: spoilers
+            )
+        } else {
+            SettingsMenuRow(title: "Layout", value: displayed.map { Text($0.title) } ?? Text("Default")) {
+                Picker("Layout", selection: Binding(get: { displayed }, set: { if $0 != displayed { style = $0 } })) {
+                    if allowsDefault { Text("Default").tag(CollectionSection.CardStyle?.none) }
+                    ForEach(CollectionSection.CardStyle.allCases.filter { $0 != .featured || !isShowcase }, id: \.self) { option in
+                        Text(option.title).tag(Optional(option))
+                    }
                 }
             }
+            .accessibilityIdentifier("collection-section-card-style")
         }
-        .accessibilityIdentifier("collection-section-card-style")
         if showsLogo, displayed == .landscape {
             SettingsMenuRow(title: "Logo", value: Text(titleLogo.title)) {
                 Picker("Logo", selection: $titleLogo) {
@@ -480,7 +503,7 @@ struct HomeSectionSettingsView: View {
 
     var body: some View {
         HomeEditorPage(title: choice.homeEditorTitle(in: visibility.visibility), showsHeader: true) {
-            if let source = choice.homeEditorSource {
+            if choice.id != .global(.continueWatching), let source = choice.homeEditorSource {
                 HStack(spacing: 12) {
                     choice.homeEditorProviderMark
                     source.font(.subheadline).plozzForeground(.secondary)
@@ -503,16 +526,8 @@ struct HomeSectionSettingsView: View {
             }
             if choice.id == .global(.continueWatching) {
                 ContinueWatchingArtworkPicker(style: Binding(
-                    get: {
-                        if visibility.continueWatchingLayout == .portrait { return .portraitPosters }
-                        return visibility.continueWatchingShowsSeriesArtwork ? .logoAndArtwork : .thumbnail
-                    },
-                    set: { option in
-                        if option.layout == .landscape {
-                            visibility.setContinueWatchingShowsSeriesArtwork(option.showsSeriesArtwork)
-                        }
-                        visibility.setContinueWatchingLayout(option.layout)
-                    }
+                    get: { visibility.continueWatchingArtworkStyle },
+                    set: { visibility.continueWatchingArtworkStyle = $0 }
                 ), playbackDetails: visibility.continueWatchingPlaybackDetails,
                    captions: cards.captions, isShowcase: previewsShowcase)
                 .settingsSearchAnchor("continue-artwork-layout")
@@ -521,8 +536,6 @@ struct HomeSectionSettingsView: View {
                 #else
                 SettingsSectionGroup { presentationControls }
                 #endif
-                Text("Appearance also applies on Recommended.")
-                    .settingsHelperText()
                 #if os(tvOS)
                 SettingsControlGroup { behaviorControls }
                 #else
@@ -675,60 +688,139 @@ private struct ContinueWatchingPlaybackDetailsControl: View {
     }
 }
 
+package struct HomeAddRowDestination: View {
+    package enum Kind: Hashable {
+        case custom, existing
+    }
+
+    let kind: Kind
+    let inventory: HomeSectionCatalogModel
+    let visibility: HomeLibraryVisibilityModel
+    let libraries: [AggregatedLibrary]
+    let accounts: [ResolvedAccount]
+    let spoilerSettings: SpoilerSettings
+    let onAdded: (HomeRowID) -> Void
+    @Environment(CardStyleSettingsModel.self) private var cards
+
+    package init(
+        _ kind: Kind, inventory: HomeSectionCatalogModel, visibility: HomeLibraryVisibilityModel,
+        libraries: [AggregatedLibrary], accounts: [ResolvedAccount], spoilerSettings: SpoilerSettings,
+        onAdded: @escaping (HomeRowID) -> Void
+    ) {
+        self.kind = kind
+        self.inventory = inventory
+        self.visibility = visibility
+        self.libraries = libraries
+        self.accounts = accounts
+        self.spoilerSettings = spoilerSettings
+        self.onAdded = onAdded
+    }
+
+    package var body: some View {
+        switch kind {
+        case .custom:
+            HomeContentPickerView(
+                selections: .constant([]), inventory: inventory, visibility: visibility,
+                libraries: libraries, accounts: accounts,
+                creation: .init(spoilers: spoilerSettings, cards: cards, onAdded: onAdded)
+            )
+        case .existing:
+            HomeExistingRowsView(
+                inventory: inventory, visibility: visibility, libraries: libraries, accounts: accounts,
+                onAdded: onAdded
+            )
+        }
+    }
+}
+
 struct HomeAddSectionView: View {
     let inventory: HomeSectionCatalogModel
     let visibility: HomeLibraryVisibilityModel
     let libraries: [AggregatedLibrary]
     let accounts: [ResolvedAccount]
     @Environment(\.homeContentSnapshot) private var homeSnapshot
-    var spoilerSettings: SpoilerSettings = .default
+    let spoilerSettings: SpoilerSettings
+    let onAdded: ((HomeRowID) -> Void)?
+    #if os(tvOS)
+    @Environment(\.settingsPageContext) private var context
+    #endif
     @Environment(CardStyleSettingsModel.self) private var cards
     @SettingsPageDismiss private var dismiss
-    @State private var failed = false
     @State private var reloadRevision = 0
 
+    init(
+        inventory: HomeSectionCatalogModel, visibility: HomeLibraryVisibilityModel,
+        libraries: [AggregatedLibrary], accounts: [ResolvedAccount],
+        spoilerSettings: SpoilerSettings = .default, onAdded: ((HomeRowID) -> Void)? = nil
+    ) {
+        self.inventory = inventory
+        self.visibility = visibility
+        self.libraries = libraries
+        self.accounts = accounts
+        self.spoilerSettings = spoilerSettings
+        self.onAdded = onAdded
+    }
+
+    private func finish(_ id: HomeRowID) {
+        if let onAdded { return onAdded(id) }
+        #if os(tvOS)
+        if let context { return context.dismissSubtree() }
+        #endif
+        dismiss()
+    }
+
+    private func destination(_ kind: HomeAddRowDestination.Kind) -> some View {
+        HomeAddRowDestination(
+            kind, inventory: inventory, visibility: visibility, libraries: libraries,
+            accounts: accounts, spoilerSettings: spoilerSettings, onAdded: finish
+        )
+        .environment(cards)
+    }
+
     var body: some View {
+        let catalog = inventory.currentCatalog(libraries: libraries, accounts: accounts, visibility: visibility)
+        let choices = catalog.rowsToAdd(in: visibility.visibility)
         HomeEditorPage(title: Text("Add row"), showsHeader: true) {
-            HomeEditorLink {
-                CollectionSectionCreationView(
-                    inventory: inventory, visibility: visibility, libraries: libraries, accounts: accounts,
-                    spoilerSettings: spoilerSettings
-                )
-                .environment(cards)
+            SettingsPageLink {
+                destination(.custom)
             } label: {
-                HomeEditorRowLabel(title: Text("Custom row"))
+                HomeRowFanLabel(visibility: visibility.visibility)
             }
+            #if os(tvOS)
+            .buttonStyle(SettingsFocusButtonStyle(size: .navigation))
+            #else
+            .buttonStyle(.plain)
+            #endif
+            .accessibilityLabel(Text("Custom row"))
             .accessibilityIdentifier("home-add-collection")
-            let catalog = inventory.currentCatalog(libraries: libraries, accounts: accounts, visibility: visibility)
-            let disabled = Set(catalog.sections(in: visibility.visibility).disabled)
-            let choices = catalog.editableChoices(in: visibility.visibility).filter { disabled.contains($0.id) }
+            #if os(tvOS)
+            .settingsPageEntryFocus()
+            #endif
             if !choices.isEmpty {
-                Text("Available rows")
-                    .font(.headline)
-                    .padding(.top, 12)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            ForEach(choices) { choice in
-                Button {
-                    do {
-                        try visibility.setHomeSectionVisible(true, id: choice.id, catalog: catalog)
-                        dismiss()
-                    } catch { failed = true }
+                SettingsPageLink {
+                    destination(.existing)
                 } label: {
-                    HomeSectionChoiceLabel(
-                        choice: choice, accessory: "plus", accounts: accounts, visibility: visibility.visibility
-                    )
+                    HomeExistingRowLabel(choices: choices, accounts: accounts, settings: visibility.visibility)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 16)
+                        #if os(iOS)
+                        .settingsGroupSurface(cornerRadius: MobileSettingsMetrics.groupCornerRadius)
+                        #endif
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(SettingsFormButtonStyle())
-                .accessibilityIdentifier("home-add-\(choice.id.presentationID)")
+                #if os(tvOS)
+                .buttonStyle(SettingsFocusButtonStyle(size: .navigation))
+                #else
+                .buttonStyle(.plain)
+                #endif
+                .accessibilityIdentifier("home-add-existing")
             }
             HomeCatalogStatus(inventory: inventory, accounts: accounts, libraries: libraries) {
                 reloadRevision += 1
             }
-            if visibility.visibility.mergesNextUpRows {
+            if choices.isEmpty && visibility.visibility.mergesNextUpRows {
                 Text("Next Up is included in Continue Watching.").font(.footnote).plozzForeground(.secondary)
             }
-            if failed { InlineErrorMessage(Text("Couldn't update this row. Try again.")) }
         }
         .task(id: HomeSectionCatalogModel.loadID(
             libraries: libraries, accounts: accounts, visibility: visibility, revision: reloadRevision
@@ -871,7 +963,7 @@ struct HomeCatalogStatus: View {
             VStack(alignment: .leading, spacing: 12) {
                 ForEach(accounts.filter { inventory.serverFailures[$0.account.id] != nil }, id: \.account.id) { source in
                     if let error = inventory.serverFailures[source.account.id], error != .cancelled {
-                        InlineErrorMessage(message(server: source.account.server.name, error: error))
+                        InlineErrorMessage(HomeSectionCatalogModel.failureMessage(server: source.account.server.name, error: error))
                             .accessibilityIdentifier("home-server-failure-\(source.account.id)")
                     }
                 }
@@ -888,28 +980,29 @@ struct HomeCatalogStatus: View {
             .accessibilityIdentifier("home-section-discovery-issues")
         }
     }
-
-    private func message(server: String, error: AppError) -> Text {
-        if error == .serverUnreachable { return Text("\(server) is offline.") }
-        if case .profilePINRequired = error { return Text(error.userMessage) }
-        if error.requiresSignIn { return Text("Sign in to \(server) again.") }
-        return Text("Couldn't load rows from \(server).")
-    }
 }
 
 struct HomeRowPresetPicker: View {
     let visibility: HomeLibraryVisibilityModel
+    var inline = false
     @State private var resetDefaults: HomeRowCustomization.Defaults?
 
-    private var current: HomeRowCustomization.Defaults {
-        switch visibility.visibility.rowCustomization?.defaults {
-        case .matchServer: .matchServer
-        case .combined: .combined
-        default: .custom
+    var body: some View {
+        control.homeRowPresetConfirmation(visibility, pending: $resetDefaults)
+    }
+
+    @ViewBuilder private var control: some View {
+        if inline {
+            SettingsMenuRow(title: "Row preset", value: currentTitle) {
+                HomeRowPresetSelection(visibility: visibility, pending: $resetDefaults).labelsHidden()
+            }
+            .accessibilityIdentifier("home-row-preset")
+        } else {
+            standaloneControl
         }
     }
 
-    var body: some View {
+    private var standaloneControl: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
                 presetLabel
@@ -930,32 +1023,18 @@ struct HomeRowPresetPicker: View {
             }
         }
         .frame(minHeight: 44)
-        .confirmationDialog(
-            "Replace your row arrangement?",
-            isPresented: Binding(
-                get: { resetDefaults != nil },
-                set: { if !$0 { resetDefaults = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let preset = resetDefaults {
-                Button {
-                    visibility.useRowDefaults(preset)
-                    resetDefaults = nil
-                } label: {
-                    if preset == .matchServer { Text("Match server") }
-                    else { Text("Combined rows") }
-                }
-            }
-            Button("Cancel", role: .cancel) { resetDefaults = nil }
-        } message: {
-            if resetDefaults == .matchServer { Text("Follow your servers' Home rows.") }
-            else { Text("Start with rows across all libraries.") }
-        }
+    }
+
+    private var presetTitle: Text {
+        #if os(tvOS)
+        Text("Row preset")
+        #else
+        Text("Preset")
+        #endif
     }
 
     private var presetLabel: some View {
-        Text("Preset")
+        presetTitle
             #if os(iOS)
             .font(.subheadline.weight(.semibold))
             .settingsRowSecondary()
@@ -965,7 +1044,8 @@ struct HomeRowPresetPicker: View {
 
     @ViewBuilder private var picker: some View {
         Menu {
-            selectionPicker.pickerStyle(.inline).labelsHidden()
+            HomeRowPresetSelection(visibility: visibility, pending: $resetDefaults)
+                .pickerStyle(.inline).labelsHidden()
         } label: {
             HStack(spacing: 8) {
                 currentTitle.fixedSize(horizontal: false, vertical: true)
@@ -986,33 +1066,12 @@ struct HomeRowPresetPicker: View {
         .buttonBorderShape(.capsule)
         .frame(minHeight: 44)
         #endif
-        .accessibilityLabel(Text("Preset"))
+        .accessibilityLabel(presetTitle)
         .accessibilityValue(currentTitle)
         .accessibilityIdentifier("home-row-preset")
         .settingsSearchAnchor("home-row-preset")
     }
 
-    private var currentTitle: Text {
-        switch current {
-        case .matchServer: Text("Match server")
-        case .combined: Text("Combined rows")
-        default: Text("Custom")
-        }
-    }
-
-    private var selectionPicker: some View {
-        Picker("Preset", selection: Binding(
-            get: { current },
-            set: { proposed in
-                if proposed != current, proposed != .custom { resetDefaults = proposed }
-            }
-        )) {
-            if current == .custom {
-                Text("Custom").tag(HomeRowCustomization.Defaults.custom).disabled(true)
-            }
-            Text("Match server").tag(HomeRowCustomization.Defaults.matchServer)
-            Text("Combined rows").tag(HomeRowCustomization.Defaults.combined)
-        }
-    }
+    private var currentTitle: Text { Text(visibility.rowPreset.title) }
 }
 #endif

@@ -5,7 +5,7 @@ import Observation
 ///
 /// Two independent caches carry a size budget:
 ///   * the **derived artwork** cache (right-sized image derivatives of direct-share
-///     artwork — `CoreUI.LocalArtworkDerivedCache`, whose build hard-cap is 64 MiB), and
+///     artwork — `PlozzCoreUI.LocalArtworkDerivedCache`, whose build hard-cap is 64 MiB), and
 ///   * the **resolved-URL metadata** cache (the small JSON of resolved artwork URLs
 ///     and remembered negatives — `MetadataKit.MetadataDiskCache`, build default 16 MiB).
 ///

@@ -3,6 +3,7 @@ import CoreImage
 import SwiftUI
 import XCTest
 @testable import PlozzCoreUI
+@testable import SharedRendering
 
 final class QRCodeRenderingTests: XCTestCase {
     @MainActor

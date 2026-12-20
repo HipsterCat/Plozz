@@ -14,7 +14,7 @@ public enum ArtworkNetworkFileFailure: String, Codable, Sendable, Equatable {
 }
 
 /// Transport-neutral terminal loading error. Adapters use this instead of leaking
-/// a transport-specific error type into CoreUI.
+/// a transport-specific error type into PlozzCoreUI.
 public struct ArtworkNetworkFileLoadError: Error, Sendable, Equatable {
     public let failure: ArtworkNetworkFileFailure
 
